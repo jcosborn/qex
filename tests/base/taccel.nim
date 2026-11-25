@@ -1,6 +1,6 @@
 import testutils
 import qex, base/hyper
-import comms/[halo, halogpu]
+import comms/[gather, halo, halogpu]
 import backend/accel
 
 # The kernels of backend/accel, which the CPU backend runs on the host:
@@ -34,6 +34,8 @@ proc checkHalo(lo: auto; reps: int): float =
   ## Mismatches of the neighbors x+-mu of the sites x of each parity, local
   ## or through a GpuHaloEx of the other parity, over reps exchanges of
   ## fields with ne reals per site: real c of site y is 8 lex(y) + c + rep/2.
+  ## With blocks the receive buffer is read in the layout of a field, and
+  ## the positions between the messages hold zeros.
   const V = lo.V
   const ne = 3
   let nd = lo.nDim
@@ -52,14 +54,22 @@ proc checkHalo(lo: auto; reps: int): float =
   let z = newSeq[int32](nd)
   let f = dev(ne*n)
   var hf = newSeq[float](ne*n)
-  for ps in 0..3:  # parity of the sites sent; then the same with the halo as sites
+  for ps in 0..5:  # parity of the sites sent; then the same with the halo as sites, with blocks
     let p = ps mod 2
-    let st = ps >= 2
+    let st = ps div 2 == 1
+    let bl = ps div 2 == 2
     let hm = hl.makeHaloMap(c, offs, p, sites = false)
-    let ex = newGpuHaloEx[float](hm.gather, ne, n, V, c, sites = st)
-    let src = hl.haloSource(hm.gather, sites = st)
+    let ex = newGpuHaloEx[float](hm.gather, ne, n, V, c, sites = st, blocks = bl)
+    let src = hl.haloSource(hm.gather, sites = st, blocks = bl)
     let ro = host(ex.rofs, ex.nrecv)
     let rs = host(ex.rstr, ex.nrecv)
+    var used = newSeq[bool](ex.nrecv)  # with blocks: the positions of received lanes
+    if bl:
+      for q in recvPos(hm.gather, V): used[q] = true
+      for q in 0..<ex.nrecv:  # the layout of a field
+        if ro[q] != int32((q div V)*ne*V + q mod V) or rs[q] != V: result += 1
+      for b in blockStarts(hm.gather.rmsginfo, V):
+        if b mod V != 0: result += 1
     let q = 1 - p
     let o0 = if q == 0: 0 else: lo.nEvenOuter
     let o1 = if q == 0: lo.nEvenOuter else: no
@@ -95,8 +105,58 @@ proc checkHalo(lo: auto; reps: int): float =
           if j >= 0 and j < n and hp[d] >= 0:
             for a in 0..<ne:
               if hr[int(ro[hp[d]]) + a*int(rs[hp[d]])] != hf[((j div V)*ne + a)*V + j mod V]: result += 1
+      for q in 0..<ex.nrecv:
+        if bl and not used[q]:
+          for a in 0..<ne:
+            if hr[int(ro[q]) + a*int(rs[q])] != 0.0: result += 1
       c.barrier  # the peers read their receive buffers before the next exchange
     ex.free
+  gpuFree(f)
+  c.allReduce(result)
+
+proc checkBlocks(lo: auto): float =
+  ## Mismatches of an exchange with blocks of messages that do not fill
+  ## their blocks: 5 lanes from the next rank and 3 from the one before, in
+  ## one message of 8 on 2 ranks, with real a of lane j at 4 lex(j) + a.
+  const V = lo.V
+  const ne = 2
+  let n = lo.nSites
+  let c = getDefaultComm()
+  let nr = c.size
+  let me = c.rank
+  let z = newSeq[int32](lo.nDim)
+  var hf = newSeq[float](ne*n)
+  for j in 0..<n:
+    for a in 0..<ne:
+      hf[((j div V)*ne + a)*V + j mod V] = float(4*lo.site(j div V, j mod V, z) + a)
+  let f = dev(ne*n)
+  gpuMemCpyToGpu(f, addr hf[0], ne*n*sizeof(float))
+  var rl: seq[RecvList]
+  for j in 0..<5: rl.add RecvList(didx: int32 j, srank: int32((me + 1) mod nr), sidx: int32((3*j + 1) mod n))
+  for j in 0..<3: rl.add RecvList(didx: int32(5 + j), srank: int32((me + nr - 1) mod nr), sidx: int32((7*j + 2) mod n))
+  let want = rl  # the gather map sorts rl
+  let gm = c.makeGatherMap(rl)
+  let ex = newGpuHaloEx[float](gm, ne, n, V, c, blocks = true)
+  ex.pack(f)
+  ex.start
+  ex.wait
+  let hr = host(ex.rbuf, ne*ex.nrecv)
+  let rp = recvPos(gm, V)
+  var used = newSeq[bool](ex.nrecv)
+  var x = newSeq[cint](lo.nDim)
+  for k, d in gm.rdest:  # received lane k: element d of rl
+    let p = int rp[k]
+    used[p] = true
+    lo.coord(x, int want[d].srank, int want[d].sidx)
+    for a in 0..<ne:
+      if hr[(p div V)*ne*V + a*V + p mod V] != float(4*lexIndex(x, lo.physGeom) + a): result += 1
+  if nr > 1 and gm.rdest.len != 8: result += 1
+  for p in 0..<ex.nrecv:
+    if not used[p]:
+      for a in 0..<ne:
+        if hr[(p div V)*ne*V + a*V + p mod V] != 0.0: result += 1
+  c.barrier
+  ex.free
   gpuFree(f)
   c.allReduce(result)
 
@@ -319,6 +379,10 @@ suite "backend/accel":
       let lo = latticeFromLocalLattice(ll, nRanks).newLayout
       echo "lattice ", lo.physGeom, "  ranks ", lo.rankGeom, "  lanes ", lo.innerGeom
       check checkHalo(lo, 3) == 0
+
+  test "GpuHaloEx with blocks that the messages do not fill":
+    let lo = latticeFromLocalLattice([4,4,4,8], nRanks).newLayout
+    check checkBlocks(lo) == 0
 
 # sumFixed with maxima: the components whose bit of mx is set.
 

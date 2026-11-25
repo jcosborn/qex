@@ -213,16 +213,35 @@ proc haloSites*(gm: GatherMap; v: int): seq[int32] =
       result[g*v + l] = if keep[g]: int32(k*v + l) else: -1
     if keep[g]: inc k
 
-proc haloSource*[L](hl: HaloLayout[L], gm: GatherMap; sites = false): seq[int32] =
+proc blockStarts*(ms: seq[MsgInfo]; v: int): seq[int32] =
+  ## With blocks: the first position of each message and, last, their count:
+  ## every message starts a block of v positions.
+  var b = 0
+  for m in ms:
+    result.add int32 b
+    b += (int(m.count) + v - 1) div v * v
+  result.add int32 b
+
+proc recvPos*(gm: GatherMap; v: int): seq[int32] =
+  ## With blocks: the receive position of each received element of gm.
+  result = newSeq[int32](gm.rdest.len)
+  let bs = blockStarts(gm.rmsginfo, v)
+  for i, m in gm.rmsginfo:
+    for k in 0..<int(m.count): result[int(m.start) + k] = bs[i] + int32(k)
+
+proc haloSource*[L](hl: HaloLayout[L], gm: GatherMap; sites = false; blocks = false): seq[int32] =
   ## For each halo lane V*(i-nOut)+l filled by gm: the local site copied into
   ## it, or V*nOut + its position in the receive buffer; -1 for lanes gm
-  ## leaves out.  sites as given to newGpuHaloEx.
+  ## leaves out.  sites and blocks as given to newGpuHaloEx.
   result = newSeq[int32](L.V*(hl.nExt - hl.nOut))
   for i in 0..<result.len: result[i] = -1
   for k in 0..<gm.ldest.len: result[gm.ldest[k]] = gm.lidx[k]
   if sites and backendIsCpu:
     let hp = haloSites(gm, L.V)
     for d in gm.rdest: result[d] = int32(L.V*hl.nOut + hp[d])
+  elif blocks:
+    let rp = recvPos(gm, L.V)
+    for k in 0..<gm.rdest.len: result[gm.rdest[k]] = int32(L.V*hl.nOut) + rp[k]
   else:
     for k in 0..<gm.rdest.len: result[gm.rdest[k]] = int32(L.V*hl.nOut + k)
 
@@ -233,7 +252,8 @@ type
     ## Halo exchange of a field in device memory in the qex SIMD layout: real
     ## c of site i at ((i div v)*ne + c)*v + i mod v for v lanes.  The
     ## buffers hold message m at ne*m.start, with
-    ## component c of its k-th site at ne*m.start + c*m.count + k.  Send
+    ## component c of its k-th site at ne*m.start + c*m.count + k; with
+    ## blocks, in the layout of a field, see newGpuHaloEx.  Send
     ## slot k takes component c at sdst[k][c*sstr[k]]: in sbuf, or, for peers
     ## on the same host with a GPU backend, directly in their rbuf through a
     ## Level Zero, CUDA or HIP IPC mapping, announced with a one byte
@@ -272,12 +292,24 @@ type
     mems: seq[QMP_msgmem_t]
     msg: QMP_msghandle_t  # all receives and sends, declared once
 
-proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false): GpuHaloEx[T] =
+proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false; blocks = false): GpuHaloEx[T] =
   ## sites: the halo as sites where kernels compute on SIMD vectors (the CPU
   ## backend).  Use haloSource with the same sites.
+  ## blocks: the buffers in the layout of a field, position p with component
+  ## c at (p div v)*ne*v + c*v + p mod v, each message from a block of v
+  ## positions on (blockStarts, recvPos): kernels read the receive buffer as
+  ## the sites after those of a field.  The positions between the messages
+  ## hold zeros.
   tic("newGpuHaloEx")
   let st = sites and backendIsCpu
+  doAssert not (st and blocks)
   var ex = GpuHaloEx[T](ne: ne, n: n, v: v, nsend: gm.sidx.len, nrecv: gm.rdest.len, comm: c, sites: st)
+  let sb = blockStarts(gm.smsginfo, v)
+  let rb = blockStarts(gm.rmsginfo, v)
+  if blocks: ex.nrecv = int rb[^1]
+  template soff(i: int): int = (if blocks: ne*int(sb[i]) else: ne*int(gm.smsginfo[i].start))  # message i in sbuf
+  template roff(i: int): int = (if blocks: ne*int(rb[i]) else: ne*int(gm.rmsginfo[i].start))  # message i in rbuf
+  template mlen(m: MsgInfo): int = (if blocks: ne*((int(m.count) + v - 1) div v * v) else: ne*int(m.count))
   var sidx = gm.sidx
   var hp: seq[int32]  # with sites: the halo position of each halo lane
   var ld: seq[int32]  # with sites: the halo positions filled from this rank
@@ -293,11 +325,18 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false): Gpu
     ex.nsend = sidx.len
   ex.sidx = sidx.toDevice
   if gm.sidx.len > 0:
-    ex.sbuf = cast[ptr UncheckedArray[T]](gpuMalloc(ne*gm.sidx.len*sizeof(T)))
+    ex.sbuf = cast[ptr UncheckedArray[T]](gpuMalloc(ne*(if blocks: int sb[^1] else: gm.sidx.len)*sizeof(T)))
   if ex.nrecv > 0:
     ex.rbuf = cast[ptr UncheckedArray[T]](gpuMalloc(ne*ex.nrecv*sizeof(T)))
   if st and ex.nmsg > 0:
     ex.mbuf = cast[ptr UncheckedArray[T]](gpuMalloc(ne*ex.nmsg*sizeof(T)))
+  if blocks:  # messages carry their blocks whole; peers store only their positions
+    for k in 0..1:
+      let b = if k == 0: ex.sbuf else: ex.rbuf
+      let m = if k == 0: ne*int(sb[^1]) else: ne*ex.nrecv
+      if m > 0:
+        onGpu(m):
+          for i in gpuRange(m): b[i] = T(0)
   ex.smsg = gm.smsginfo
   ex.rmsg = gm.rmsginfo
   ex.flags.newSeq(1 + ex.rmsg.len)
@@ -328,6 +367,10 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false): Gpu
     ex.mdst = md.toDevice
     ex.mofs = mo.toDevice
     ex.mstr = ms.toDevice
+  elif blocks:
+    for p in 0..<ex.nrecv:
+      ro[p] = int32((p div v)*ne*v + p mod v)
+      rs[p] = int32 v
   else:
     for m in ex.rmsg:
       for k in 0..<m.count:
@@ -355,7 +398,7 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false): Gpu
     var ns, nr = 0
     for i, m in ex.rmsg:
       if ex.rpeer[i]:
-        rout[i] = ipcExport(addr ex.rbuf[ne*m.start])
+        rout[i] = ipcExport(addr ex.rbuf[roff(i)])
         c.pushSend(m.rank, addr rout[i], sizeof(GpuIpc))
         inc ns
     for i, m in ex.smsg:
@@ -374,15 +417,19 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false): Gpu
     sd[gm.sidx.len + i] = cast[ptr UncheckedArray[T]](addr ex.rbuf[ro[p]])
     ss[gm.sidx.len + i] = int32 v
   for i, m in ex.smsg:
-    var base = cast[ptr UncheckedArray[T]](addr ex.sbuf[ne*m.start])
+    var base = cast[ptr UncheckedArray[T]](addr ex.sbuf[soff(i)])
     when ipc:
       if ex.speer[i]:
         let (b, p) = ipcOpen(sin[i])
         ex.peers.add b
         base = cast[ptr UncheckedArray[T]](p)
     for k in 0..<m.count:
-      sd[m.start+k] = cast[ptr UncheckedArray[T]](addr base[k])
-      ss[m.start+k] = int32 m.count
+      if blocks:
+        sd[m.start+k] = cast[ptr UncheckedArray[T]](addr base[(k div v)*ne*v + k mod v])
+        ss[m.start+k] = int32 v
+      else:
+        sd[m.start+k] = cast[ptr UncheckedArray[T]](addr base[k])
+        ss[m.start+k] = int32 m.count
   when ipc:
     c.barrier  # every peer has opened the handles we exported
     for i in 0..<ex.rmsg.len:
@@ -393,14 +440,14 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false): Gpu
   let qc = CommQmp(c).comm
   var hs: seq[QMP_msghandle_t]
   for i, m in ex.rmsg:
-    let rb = if st: ex.mbuf else: ex.rbuf
+    let rbf = if st: ex.mbuf else: ex.rbuf
     let mm = if ex.rpeer[i]: QMP_declare_msgmem(addr ex.flags[1+i], 1)
-             else: QMP_declare_msgmem(addr rb[ne*m.start], csize_t(ne*m.count*sizeof(T)))
+             else: QMP_declare_msgmem(addr rbf[roff(i)], csize_t(mlen(m)*sizeof(T)))
     ex.mems.add mm
     hs.add QMP_comm_declare_receive_from(qc, mm, cint m.rank, 0)
   for i, m in ex.smsg:
     let mm = if ex.speer[i]: QMP_declare_msgmem(addr ex.flags[0], 1)
-             else: QMP_declare_msgmem(addr ex.sbuf[ne*m.start], csize_t(ne*m.count*sizeof(T)))
+             else: QMP_declare_msgmem(addr ex.sbuf[soff(i)], csize_t(mlen(m)*sizeof(T)))
     ex.mems.add mm
     hs.add QMP_comm_declare_send_to(qc, mm, cint m.rank, 0)
   if hs.len > 0: ex.msg = QMP_declare_multiple(addr hs[0], cint hs.len)
