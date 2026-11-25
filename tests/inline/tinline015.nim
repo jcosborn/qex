@@ -3,8 +3,9 @@ import macros
 getOptimPragmas()
 
 # inlineProcs copies the body of a proc into the code, except for procs
-# marked for kernels (gpuInline, gpuCall), which stay calls; it stops on a
-# proc whose copy would go wrong.
+# marked for kernels (gpuInline, gpuCall) and system procs that call other
+# procs or that a copy gets wrong, which stay calls; it stops on a proc
+# whose copy would go wrong.
 
 proc twice(x: float): float {.gpuInline.} = 2.0*x
 proc thrice(x: float): float {.gpuCall.} = 3.0*x
@@ -59,7 +60,19 @@ proc run =
       swap2(r, 1.0, 3.0)
   echo "* each copy declares its own variables: ", r, " ", redecl
   doAssert r == 17.0 and redecl == 0
+  let mins = calls("min"):
+    inlineProcs:
+      r = min(r, 2.0) + max(r, 3.0)
+  let abss = calls("abs"):
+    inlineProcs:
+      r = abs(-r)
+  echo "* system procs of magics and C functions are copied: ", r, " ", mins, " ", abss
+  doAssert r == 19.0 and mins == 0 and abss == 0
   var a = [1.0, 2.0, 3.0]
+  inlineProcs:
+    r = a[^1]  # [] of system for a var array returns a var
+  echo "* system procs that a copy gets wrong stay calls: ", r
+  doAssert r == 3.0
   doAssert not compiles((inlineProcs: (at(a, 1) = 5.0)))
   doAssert not compiles((inlineProcs: (discard cadd(1, 2))))
   echo "* a var result and C text naming a parameter stop the compile"

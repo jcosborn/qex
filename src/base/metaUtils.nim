@@ -708,28 +708,43 @@ proc namesParam(n: NimNode; names: seq[string]): bool =
   for c in n:
     if namesParam(c, names): return true
 
-proc checkCopy(call, impl: NimNode) =
-  ## The two forms of a proc that a copy of its body gets wrong.
+proc copyError(impl: NimNode): string =
+  ## The two forms of a proc that a copy of its body gets wrong; "" for
+  ## other routines.
   if impl.kind notin {nnkProcDef, nnkFuncDef}: return
-  let fix = ": inlineProcs cannot copy it; mark it gpuInline or gpuCall"
-  if impl.params[0].kind == nnkVarTy:
-    error($call.callName & " returns a var" & fix, call)
+  if impl.params[0].kind == nnkVarTy: return " returns a var"
   var names = @["result"]
   for i in 1..<impl.params.len:
     for j in 0..<impl.params[i].len-2: names.add $impl.params[i][j]
-  if namesParam(impl.body, names):
-    error($call.callName & " names a parameter in the text of an emit" & fix, call)
+  if namesParam(impl.body, names): return " names a parameter in the text of an emit"
+
+proc checkCopy(call, impl: NimNode) =
+  let e = copyError(impl)
+  if e != "":
+    error($call.callName & e & ": inlineProcs cannot copy it; mark it gpuInline or gpuCall", call)
 
 proc callImpl(it: NimNode): NimNode =
   ## the implementation of the routine or type that the call it names, nil
   ## for other nodes
   if it.kind in CallNodes and it.callName.kind == nnkSym: it.callName.getImpl else: nil
 
+proc callsProcs(n: NimNode): bool =
+  ## whether n calls anything but magics and C functions
+  if n.kind in CallNodes:
+    let impl = callImpl(n)
+    if impl.isNil or impl.kind notin RoutineNodes or impl.isNotMagic: return true
+  for c in n:
+    if callsProcs(c): return true
+
 proc copied(impl: NimNode): bool =
   ## whether inlineProcs copies the body of the routine impl into a kernel:
   ## calls through proc variables (outOfMemHook) stay calls, so do procs
-  ## marked for kernels (gpuInline, gpuCall of base/basicOps)
-  impl.kind in RoutineNodes and impl.isNotMagic and not impl.systemProc and
+  ## marked for kernels (gpuInline, gpuCall of base/basicOps) and system
+  ## procs that call other procs or that a copy gets wrong.  System procs
+  ## that call only magics and C functions (min, max, abs of floats) are
+  ## copied: CUDA and HIP device code cannot call them.
+  impl.kind in RoutineNodes and impl.isNotMagic and
+    not (impl.systemProc and (impl.body.callsProcs or impl.copyError != "")) and
     not impl.hasPragma(["gpuProc"]) and
     impl.body.kind!=nnkEmpty and
     impl.kind != nnkIteratorDef and
