@@ -631,9 +631,9 @@ proc boxCheck(lo: auto; sites: static bool): int =
       if acc[l*(nd+1) + r] != want: inc result
   c.barrier
   rx.free
-  # kernels: the fields read through their views at every box site; on
-  # ord, the values of field q at x+q, filled; on the local sites, those at
-  # x-q
+  # kernels: the fields read through their views and their read views at
+  # every box site; on ord, the values of field q at x+q, filled; on the
+  # local sites, those at x-q
   const L = when sites: V else: 1
   let m = b.nb
   let rv = GpuFields[V,GT](f: gpuFieldView(lo, ST, bf), st: nbo)
@@ -642,6 +642,12 @@ proc boxCheck(lo: auto; sites: static bool): int =
       let e = SiteV[L](i)
       for q in 0..<nf: rv[q][e] := hv[q][e]
   let h1 = host(bf, nf*18*nbl)
+  let hd = rd(hv)
+  onGpu(m):
+    for i in gpuRange(m):
+      let e = SiteV[L](i)
+      for q in 0..<nf: rv[q][e] := hd[q][e]
+  if host(bf, nf*18*nbl) != h1: inc result
   forBox(b, nf, q, e):
     let f = b.nbrFwd(q, e)
     if f.valid: rv[q][e] := hv[q][f]

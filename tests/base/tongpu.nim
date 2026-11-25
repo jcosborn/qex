@@ -678,4 +678,47 @@ suite "QEX maths in kernels":
     when backendIsGpu or not gpuSimd: check d[0] <= 1e-24 and d[1] <= 1e-20 and d[2] <= 1e-20
     else: check d == [0.0, 0.0, 0.0]
 
+# Read views (backend/cgfield): products through them against threads code.
+
+proc readViews(lo: Layout): array[2, float] =
+  ## |r - t|^2/|t|^2 and |s - t|^2/|t|^2 of products of three fields of one
+  ## allocation through read views (r) and through the views themselves
+  ## (s), against the same statement on host fields in a threads block (t)
+  var rng = lo.newRNGField(RngMilc6, 6789)
+  var g = @[lo.ColorMatrix(), lo.ColorMatrix(), lo.ColorMatrix()]
+  type ST = typeof(g[0][0])
+  let no = lo.nSitesOuter
+  let bytes = no*sizeof(ST)
+  let p = gpuMalloc(3*bytes)
+  for q in 0..2:
+    g[q].gaussian rng
+    gpuMemCpyToGpu(cast[pointer](cast[int](p) + q*bytes), addr g[q][0], bytes)
+  let x = GpuFields[lo.V, gpuType(ST)](f: gpuFieldView(lo, ST, p), st: no)
+  let y = rd(x)
+  var r = lo.ColorMatrix()
+  var s = lo.ColorMatrix()
+  var t = lo.ColorMatrix()
+  onGpu(lo):
+    for e in r:
+      r[e] := y[0][e] * y[1][e].adj * y[2][e] + y[1][e]
+    for e in s:
+      s[e] := x[0][e] * x[1][e].adj * x[2][e] + x[1][e]
+  threads:
+    for e in t:
+      t[e] := g[0][e] * g[1][e].adj * g[2][e] + g[1][e]
+  gpuFree(p)
+  var d: array[3, float]
+  threads:
+    let a = norm2(r - t)
+    let b = norm2(s - t)
+    let c = t.norm2
+    threadSingle: d = [a, b, c]
+  [d[0]/d[2], d[1]/d[2]]
+
+suite "views":
+  test "products through read views of fields of one allocation":
+    let d = readViews(lo)
+    when backendIsGpu: check d[0] <= 1e-28 and d[1] <= 1e-28
+    else: check d[0] == 0.0 and d[1] == 0.0
+
 qexFinalize()
