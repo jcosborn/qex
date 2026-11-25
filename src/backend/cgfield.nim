@@ -144,6 +144,11 @@ else:  # lane by lane, through the views of lanes as on a device
 template gpuSites*(x: GpuField): untyped =
   items((let gpuF = x; gpuF))  # a copy: see gpuRange of backend/accel
 
+template siteLanes*(V: static int): int =
+  ## the lanes of the kernel indices SiteV of field loops: 1 on devices and
+  ## with -d:gpuSimd=false, V with whole SIMD sites
+  when backendIsGpu or not gpuSimd: 1 else: V
+
 # In a generic proc Nim looks up the implicit items of `for e in f` where the
 # proc is instantiated, so the generic code of a library writes items(f).
 template even*[V:static int, T](x: GpuField[V,T]): GpuSubField[V,T] =

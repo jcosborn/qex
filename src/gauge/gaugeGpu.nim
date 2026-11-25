@@ -12,7 +12,7 @@
 ## U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu), nu != mu.
 import qex
 import gauge
-import comms/[halo, halogpu]
+import comms/[gather, halo, halogpu]
 import backend/accel
 import backend/cgfield except n, p  # n and p are kernel locals here (link)
 import physics/qcdTypes
@@ -28,7 +28,12 @@ type
     nb*: ptr UncheckedArray[int32]  # [20][n]: x+mu, x-mu, x+mu-nu; j >= n is receive position j-n
     ord*: ptr UncheckedArray[int32]  # sites, the nin with all 20 neighbors local first
     nin*: int
-    fresh*: bool  # the halo holds the current links
+    fresh*: bool  # the halos hold the current links, those of ex and of the box
+    box*: GpuBox[siteLanes(V)]  # the sites of the field kernels and their neighbors
+    rev*: seq[SendList]  # the box lanes that compute sites of other ranks, to their owners
+    hx*: array[4, GpuHaloEx[float]]  # lanes: the halo of the box of each direction, with blocks
+    hq*: array[4, Halo[Layout[V], RawField[V,DColorMatrixV], DColorMatrixV]]  # SIMD sites: QEX's halo of each direction
+    hm*: HaloMap[Layout[V]]  # SIMD sites: the map of hq
 
 template lo18*(V, k: untyped): untyped =
   ## real 0 of site k in a link field, real e is e*V further
@@ -91,6 +96,17 @@ proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
     if pass == 0: result.nin = m
   result.ord = od.toDevice
   result.u = cast[ptr UncheckedArray[float]](gpuMalloc(4*18*n*sizeof(float)))
+  when siteLanes(V) == 1:
+    let (b, gm, rev) = laneBox(lo)
+    for mu in 0..<nd: result.hx[mu] = newGpuHaloEx[float](gm, 18, n, V, c, blocks = true)
+  else:
+    let (b, bm, rev) = siteBox(hl)
+    result.hm = bm
+    for mu in 0..<nd:
+      let f = RawField[V,DColorMatrixV](p: cast[ptr UncheckedArray[DColorMatrixV]](addr result.u[18*mu*n]))
+      result.hq[mu] = makeHalo(hl, f, DColorMatrixV)
+  result.box = b
+  result.rev = rev
   toc("done")
 
 proc free*[V: static int](g: var GpuGauge[V]) =
@@ -98,6 +114,9 @@ proc free*[V: static int](g: var GpuGauge[V]) =
   gpuFree(g.nb)
   gpuFree(g.ord)
   for mu in 0..3: g.ex[mu].free
+  for mu in 0..3:
+    if g.hx[mu] != nil: g.hx[mu].free
+  g.box.free
 
 proc upload*[V: static int](g: var GpuGauge[V]; d: ptr UncheckedArray[float]; f: openArray[Field]) =
   ## the links f to d, [4][n div V][18][V] as g.u
@@ -129,17 +148,39 @@ proc copy*[V: static int](g: GpuGauge[V]; d, s: ptr UncheckedArray[float]) =
   onGpu(4*g.n):
     df := sf
 
+proc boxHalo[V: static int](g: GpuGauge[V]) =
+  ## the halo of the box of g.u, after the barrier of update
+  when siteLanes(V) == 1:
+    for mu in 0..3: g.hx[mu].pack(cast[ptr UncheckedArray[float]](addr g.u[18*mu*g.n]))
+    for mu in 0..3: g.hx[mu].start
+    for mu in 0..3: g.hx[mu].wait
+  else:
+    for mu in 0..3: g.hq[mu].update(g.hm, getDefaultComm())
+
 proc update*[V: static int](g: var GpuGauge[V]) =
-  ## Exchanges the halo of g.u.  The barrier keeps a peer from rewriting the
-  ## halo while a kernel of this rank still reads the previous one.
+  ## Exchanges the halos of g.u, of ex and of the box.  The barrier keeps a
+  ## peer from rewriting a halo while a kernel of this rank still reads the
+  ## previous one.
   if g.fresh: return
   tic("gauge halo")
   getDefaultComm().barrier
   for mu in 0..3: g.ex[mu].pack(cast[ptr UncheckedArray[float]](addr g.u[18*mu*g.n]))
   for mu in 0..3: g.ex[mu].start
   for mu in 0..3: g.ex[mu].wait
+  g.boxHalo
   g.fresh = true
   toc("done")
+
+proc halos*[V: static int](g: GpuGauge[V]): GpuHalos[V, gpuType(DColorMatrixV)] =
+  ## g.u with the halo of the box, for kernels on g.box; current after update
+  type T = gpuType(DColorMatrixV)
+  result.f = gpuFieldView(g.lo, DColorMatrixV, g.u)
+  when siteLanes(V) == 1:
+    for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](g.hx[mu].rbuf)
+    result.nh = (g.box.nb - g.box.n) div V
+  else:
+    for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](addr g.hq[mu].halo[0])
+    result.nh = g.box.nb - g.box.n
 
 template forLinks*[V: static int](g: var GpuGauge[V]; mu, k: untyped; body: untyped) =
   ## body for the link of each direction mu and site k, in kernels of
@@ -188,13 +229,14 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, k: untyped; body: unty
             body
       for d in 0..3: g.ex[d].start
       for d in 0..3: g.ex[d].wait
-      g.fresh = true
       let m = n - nin
       onGpu(4*m, 16):
         for i in gpuRange(4*m):
           let mu = i div m
           let k = int od[nin + i - mu*m]
           body
+      g.boxHalo  # after the kernels, which read the halo of ex only
+      g.fresh = true
 
 # 3x3 complex matrices as 18 reals, U_ab at 6a+2b (re) and 6a+2b+1 (im)
 

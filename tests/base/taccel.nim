@@ -1,5 +1,6 @@
 import testutils
-import qex, base/hyper
+import qex, base/hyper, gauge
+import gauge/gaugeGpu
 import comms/[gather, halo, halogpu]
 import backend/[accel, cgfield]
 
@@ -681,6 +682,85 @@ proc boxCheck(lo: auto; sites: static bool): int =
   c.allReduce(r)
   int r
 
+proc gaugeHalos(lo: auto): int =
+  ## Errors of the halo of GpuGauge's box after update, and after forceA,
+  ## whose kernel exchanges the links itself, against the coordinates:
+  ## direction mu at lattice site x holds coordVal(x, mu + 4 k) in round k.
+  const V = lo.V
+  const L = siteLanes(V)
+  type
+    ST = typeof(lo.ColorMatrix()[0])
+    GT = gpuType(ST)
+  let nd = lo.nDim
+  let n = lo.nSites
+  var g = newGpuGauge(lo)
+  let b = g.box
+  let nbo = when L == 1: b.nb div V else: b.nb
+  let nbl = V*nbo
+  let t = host(b.t, 2*nd*b.nb)
+  let bf = dev(4*18*nbl)
+  let rv = GpuFields[V,GT](f: gpuFieldView(lo, ST, bf), st: nbo)
+  let p = g.newLinks
+  var hg = lo.newGauge
+  var x = newSeq[int](nd)
+  for k in 0..1:
+    for mu in 0..3:
+      let f = cast[ptr UncheckedArray[float]](addr hg[mu][0])
+      for e in 0..<n:
+        for d in 0..<nd: x[d] = lo.coords[d][e]
+        for r in 0..<18: f[(e div V)*18*V + r*V + e mod V] = coordVal(x, mu + 4*k, r)
+    g.upload(g.u, hg)
+    if k == 0: g.update
+    else: g.forceA(GaugeActionCoeffs(plaq: 1.0), p, 0.0)
+    let h = g.halos
+    let m = b.nb
+    onGpu(m):
+      for i in gpuRange(m):
+        let e = SiteV[L](i)
+        for mu in 0..3: rv[mu][e] := h[mu][e]
+    let hr = host(bf, 4*18*nbl)
+    var xb = newSeq[seq[int]](nbl)
+    for e in 0..<nbl:
+      let o = (e div V)*18*V + e mod V
+      if hr[o] != 0.0:
+        for d in 0..<nd: x[d] = int(hr[o + d*V]) - 1001 - 4000*k
+        xb[e] = x
+        for mu in 0..3:
+          for r in 0..<18:
+            if hr[18*mu*nbl + o + r*V] != coordVal(x, mu + 4*k, r): inc result
+    for e in 0..<n:
+      for d in 0..<nd: x[d] = lo.coords[d][e]
+      if xb[e] != x: inc result
+    for e in 0..<b.nb:  # the neighbors that the table gives hold the neighbor sites
+      for mu in 0..<nd:
+        for fb in 0..1:
+          let j = int t[(fb*nd + mu)*b.nb + e]
+          if j >= 0:
+            for l in 0..<L:  # the lanes of box site e
+              let a = L*e + l
+              if xb[a].len == 0: inc result
+              else:
+                var y = xb[a]
+                y[mu] = (y[mu] + 1 - 2*fb + lo.physGeom[mu]) mod lo.physGeom[mu]
+                if xb[L*j + l] != y: inc result
+    when L > 1:  # Halo.update fills every halo site
+      for a in 0..<nbl:
+        if xb[a].len == 0: inc result
+    for e in 0..<b.n:  # reach 1 with corners from the local sites
+      for mu in 0..<nd:
+        for nu in 0..<nd:
+          for fb in 0..3:
+            if nu == mu: continue
+            let j = int t[((fb and 1)*nd + mu)*b.nb + e]
+            if j < 0 or t[((fb shr 1)*nd + nu)*b.nb + j] < 0: inc result
+  getDefaultComm().barrier  # the peers read the halos
+  gpuFree(p)
+  gpuFree(bf)
+  g.free
+  var r = float result
+  getDefaultComm().allReduce(r)
+  int r
+
 proc boxLayout(nd: int): Layout[VLEN] =
   ## 4 dimensions: split in the last (2 ranks) or the last two (4 ranks),
   ## every direction vectorized; 5: split in the first, which is not
@@ -724,5 +804,8 @@ suite "the box of a rank (comms/halogpu)":
         let hl = lo.makeHaloLayout(@[1, 1, 1, 1, 1], @[1, 1, 1, 1, 1])
         expect ValueError:
           discard siteBox(hl)
+
+  test "GpuGauge: the halo of its box":
+    check gaugeHalos(boxLayout(4)) == 0
 
 qexFinalize()
