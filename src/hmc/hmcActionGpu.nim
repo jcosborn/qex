@@ -10,7 +10,7 @@
 ## uploaded, and the links come back once per trajectory.  The operators and
 ## solves follow stag.D, stag.solve and stagForceSolve of hmcAction with their
 ## stopping rules, so trajectories agree with hmcAction to rounding.  The
-## sums do not depend on the order of the device threads (gpuSum in a fixed
+## sums do not depend on the order of the device threads (sums in a fixed
 ## order, the CG of stagGpu in a fixed order or exactly), so
 ## a trajectory repeats bit for bit, as the checkpoint test needs.  One boundary condition holds for all
 ## fermion actions.
@@ -29,10 +29,12 @@ import gauge/[gaugeGpu, hypGpu, hypsmear]
 import hmc/[hmcAction, metropolis]
 import algorithms/[integrator]
 import backend/[accel, cgfield]
-import base/metaUtils
 import std/[sequtils, strformat, strutils, tables]
 
 export hmcAction
+# The kernels of generic procs resolve their names where a program instantiates
+# the procs: toGpu of the sums of siteRed (accel), the field statements (cgfield)
+export accel, cgfield
 
 type
   GpuActionKind* = enum gkGauge, gkFermion, gkRatio, gkPV
@@ -61,7 +63,6 @@ type
     sg*: ptr UncheckedArray[float]  ## signs of the phases and boundary conditions, stagSigns
     p*, f*, bu*, ft*, fl*, g1*, p1*: ptr UncheckedArray[float]  ## momenta, force, saved links, force of an action, one link force, reverse check copies
     w*: ptr UncheckedArray[float]  ## work vector, 6n reals
-    red*, hred*: ptr UncheckedArray[float]  ## force stats sums and maxima, device and pinned host
     smeared*: bool  ## sgo and s hold the smeared links of gg.u
     forceStats*: int  ## 1: the per action force stats of the first fermion force of each level and the first force of each gauge action in a trajectory, 2: of all
     mixed*: bool  ## force solves in mixed precision
@@ -73,9 +74,6 @@ type
     revCheckFreq*: int
     forceAccept*: bool
     atEnd: bool
-
-const nSlot = 128  # slots of the second stage of the force stats sums
-const V = VLEN
 
 proc newVec(h: HmcGpu): ptr UncheckedArray[float] =
   cast[ptr UncheckedArray[float]](gpuMalloc(6*h.s.n*sizeof(float)))
@@ -119,9 +117,6 @@ proc newHmcGpu*[U,R,S](uc: GaugeConfiguration[U]; srng: S; prng: R; tau: float; 
             addr result.g1, addr result.p1]:
     d[] = result.gg.newLinks
   result.w = result.newVec
-  let nt = (4*result.gg.n + 15) div 16
-  result.red = cast[ptr UncheckedArray[float]](gpuMalloc((3*nSlot + 3*nt)*sizeof(float)))
-  result.hred = cast[ptr UncheckedArray[float]](gpuMallocHost(3*nSlot*sizeof(float)))
   result.hmcStats = initTable[string, ActionStats]()
   result.hostNew = true
 
@@ -202,12 +197,11 @@ proc zeroLinks(h: HmcGpu; v: ptr UncheckedArray[float]) =
 
 proc resid(h: HmcGpu; x, b: ptr UncheckedArray[float]; m: float): float =
   ## |b - M(m) x|^2/|b|^2 over all sites
-  let w = h.w
-  h.s.applyMfull(w, x, m)
-  var r = gpuSum(i, 6*h.s.n, 2):
-    let d = b[i] - w[i]
-    [d*d, b[i]*b[i]]
-  getDefaultComm().allReduce(addr r[0], 2)
+  h.s.applyMfull(h.w, x, m)
+  let bv = h.vecField(b)
+  let wv = h.vecField(h.w)
+  let r = siteRed(bv, e, [roSum, roSum]):
+    [simdSum(norm2(bv[e] - wv[e])), simdSum(norm2(bv[e]))]
   r[0]/r[1]
 
 proc upload(h: HmcGpu; d: ptr UncheckedArray[float]; v: Field) =
@@ -278,55 +272,14 @@ proc solveAll(h: HmcGpu; sys: var seq[Sys]; mixed = false) =
 
 proc addForce(h: HmcGpu; a: GpuAction; secs: float) =
   ## f += ft and the stats of ft as addForce of hmcAction: the sums of |ft|^2
-  ## and |ft|^4 over the links over 4V, and the largest |ft|^2 (summed over
-  ## the ranks as rankSum does).  Thread t takes links t, t+T, ..., slot k
-  ## of nSlot threads k, k+nSlot, ..., the host the slots.
-  let n = h.gg.n
-  let nl = 4*n
-  let nt = (nl + 15) div 16
-  let f = h.f
-  let ft = h.ft
-  let rd = h.red  # [3 nSlot] slots, then [3][nt] thread sums
-  onGpu(nt):
-    for t in gpuRange(nt):
-      var s2, s4, mx = 0.0
-      for j in 0..<16:
-        let i = t + j*nt
-        if i < nl:
-          let mu = i div n
-          let k = i - mu*n
-          let o = 18*mu*n + lo18(V, k)
-          var q = 0.0
-          forStatic e, 0, 17:
-            let v = ft[o + e*V]
-            f[o + e*V] += v
-            q += v*v
-          s2 += q
-          s4 += q*q
-          if q > mx: mx = q
-      rd[3*nSlot + t] = s2
-      rd[3*nSlot + nt + t] = s4
-      rd[3*nSlot + 2*nt + t] = mx
-  onGpu(nSlot):
-    for k in gpuRange(nSlot):
-      var s2, s4, mx = 0.0
-      var t = k
-      while t < nt:
-        s2 += rd[3*nSlot + t]
-        s4 += rd[3*nSlot + nt + t]
-        if rd[3*nSlot + 2*nt + t] > mx: mx = rd[3*nSlot + 2*nt + t]
-        t += nSlot
-      rd[k] = s2
-      rd[nSlot + k] = s4
-      rd[2*nSlot + k] = mx
-  let hr = h.hred
-  gpuMemCpyToCpu(hr, rd, 3*nSlot*sizeof(float))
-  var fs: array[3, float]
-  for k in 0..<nSlot:
-    fs[0] += hr[k]
-    fs[1] += hr[nSlot + k]
-    fs[2] = max(fs[2], hr[2*nSlot + k])
-  getDefaultComm().allReduce(addr fs[0], 3)
+  ## and |ft|^4 over the links over 4V, and the largest |ft|^2 of all links
+  ## (hmcAction adds the largest of each thread over the threads and ranks)
+  let f = h.gg.linkField(h.f)
+  let ft = h.gg.linkField(h.ft)
+  let fs = siteRed(f, e, [roSum, roSum, roMax]):
+    f[e] += ft[e]
+    let q = norm2(ft[e])
+    [simdSum(q), simdSum(q*q), simdMax(q)]
   let v = 1.0/float(4*h.gg.lo.physVol)
   a.stats[a.id & "F"]["n"] += 1
   a.stats[a.id & "F"]["secs"] += secs
@@ -570,10 +523,9 @@ proc checkReverse*(h: HmcGpu): bool =
 proc generateReverse*(h: HmcGpu) =
   h.gg.copy(h.g1, h.gg.u)
   h.gg.copy(h.p1, h.p)
-  let p = h.p
-  let nl = 4*18*h.gg.n
-  onGpu(nl):
-    for i in gpuRange(nl): p[i] = -p[i]
+  let p = h.gg.linkField(h.p)
+  onGpu(4*h.gg.n):
+    p := -p
   var integ = h.integrator
   integ.evolve h.tau
   integ.finish
