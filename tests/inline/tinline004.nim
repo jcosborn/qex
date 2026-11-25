@@ -26,3 +26,14 @@ block:
     var y = 0.1
     x.redecl(y+0.01)
   echo x," ",y
+
+echo "* typeof of a local that redeclares a formal param"
+proc redecl2(r: var float, x: float) =
+  var x = 2.0*x
+  r = x + typeof(x)(1)
+block:
+  var r = 0.0
+  inlineProcs:
+    r.redecl2(1.0)
+  echo r
+  doAssert r == 3.0

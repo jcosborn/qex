@@ -474,9 +474,21 @@ proc inlineProcsY(call: NimNode, procImpl: NimNode): NimNode =
     else:
       result = n.copyNimNode
       for c in n: result.add removeTypeSections c
+  proc declTypes(n:NimNode) =
+    # var u: type(r)  ->  var u: typeof(u) of the typed symbol u, in place.
+    # The typed body keeps the type of a declaration as written, with
+    # variables and parameters as identifiers, which name nothing in the copy
+    # or a variable of the caller.
+    if n.kind in {nnkLetSection, nnkVarSection}:
+      for d in n:
+        if d.kind == nnkIdentDefs and d[^2].kind != nnkEmpty:
+          let s = if d[0].kind == nnkPragmaExpr: d[0][0] else: d[0]
+          if s.kind == nnkSym: d[^2] = newNimNode(nnkTypeOfExpr, s).add s
+    for c in n: declTypes c
   var
     pre = newStmtList()
     body = procImpl.body.copyNimTree.removeRoutines.removeTypeSections
+  declTypes body
   # echo "### body w/o routines:"
   # echo body.repr
   body = cleanIterator body
@@ -543,6 +555,9 @@ proc inlineProcsY(call: NimNode, procImpl: NimNode): NimNode =
       body = body.replaceNonDeclSym(sym, t)
   # echo "### body with fp replaced:"
   # echo body.repr
+  # New symbols for the variables of the body only: the lets of the
+  # parameters join it later, and typeof(t) of such a let keeps naming it.
+  body = regenSym body
   proc resolveGeneric(n:NimNode):NimNode =
     #echo "resolveGeneric: ", n.repr
     proc find(n:NimNode, s:string):bool =
@@ -658,9 +673,7 @@ proc inlineProcsY(call: NimNode, procImpl: NimNode): NimNode =
   # echo "====== sl"
   # echo sl.repr
   # echo "^^^^^^"
-  # result = sl
-  #result = regenSym inlineLets sl
-  result = regenSym sl
+  result = sl
   # echo "<<<<<< inlineProcsY"
   # echo result.treerepr
 
