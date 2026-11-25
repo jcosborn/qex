@@ -637,4 +637,45 @@ suite "reductions":
     check redRange(3) == [-6.0, -1.0]
     check redRange(1000) == [-500500.0, -1.0]
 
+proc projections(lo: Layout): array[3, float] =
+  ## |a - b|^2/|b|^2 of projectU, projectUderiv(r, u, x, c) and
+  ## projectUderiv(r, x, c) in a kernel (a) and in a threads block (b).
+  ## Devices copy their bodies into the kernel.  The var arguments are
+  ## values: projectUderiv(r, x, c) declares `var u: type(r)`.
+  var rng = lo.newRNGField(RngMilc6, 6789)
+  var x, c, u, d, e, v, f, g = lo.ColorMatrix()
+  x.gaussian rng
+  c.gaussian rng
+  onGpu(lo):
+    for s in x:
+      var r {.noInit.}, q {.noInit.}: evalType(x[s])
+      r.projectU x[s]
+      u[s] := r
+      q.projectUderiv(r, x[s], c[s])
+      d[s] := q
+      q.projectUderiv(x[s], c[s])
+      e[s] := q
+  threads:
+    for s in x:
+      var r {.noInit.}, q {.noInit.}: evalType(x[s])
+      r.projectU x[s]
+      v[s] := r
+      q.projectUderiv(r, x[s], c[s])
+      f[s] := q
+      q.projectUderiv(x[s], c[s])
+      g[s] := q
+  var n: array[6, float]
+  threads:
+    let t = [norm2(u - v), v.norm2, norm2(d - f), f.norm2, norm2(e - g), g.norm2]
+    threadSingle: n = t
+  [n[0]/n[1], n[2]/n[3], n[4]/n[5]]
+
+suite "QEX maths in kernels":
+  test "projectU and projectUderiv":
+    let d = projections(lo)
+    # lanes call scalar acos, cos and sin; the inverse and the Sylvester
+    # solve of the derivative raise their rounding
+    when backendIsGpu or not gpuSimd: check d[0] <= 1e-24 and d[1] <= 1e-20 and d[2] <= 1e-20
+    else: check d == [0.0, 0.0, 0.0]
+
 qexFinalize()
