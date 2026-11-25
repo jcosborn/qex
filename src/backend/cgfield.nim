@@ -57,7 +57,7 @@ proc `[]=`*[T;V,L:static int](r: GpuField[V,T], i: SiteV[L], x: auto) =
 # kernel may run statements one after the other that read and write the
 # same sites.  On a device the share is every nt-th lane from lane t; with
 # the CPU backend, whole SIMD sites, a contiguous block of the even outer
-# sites and one of the odd ones.
+# sites and one of the odd ones, visited in alternating chunks.
 
 iterator ownedLanes(lo, hi, t, nt: int): int =
   ## lanes t + k nt in lo..<hi
@@ -67,12 +67,26 @@ iterator ownedLanes(lo, hi, t, nt: int): int =
     yield i
     i += nt
 
+const ownChunk = 16  # outer sites of one parity in a row
+
 iterator ownedOuter(n, ne, lo, hi, t, nt: int): int =
   ## outer sites in lo..<hi of the block of thread t of nt in the even sites
-  ## 0..<ne and of its block in the odd sites ne..<n
-  for i in max(lo, (ne*t) div nt) ..< min(hi, (ne*(t+1)) div nt): yield i
+  ## 0..<ne and of its block in the odd sites ne..<n, in chunks of ownChunk
+  ## that alternate between the two blocks.  Even site k and odd site k are
+  ## neighbors: a loop that reads neighbors finds them in the cache when it
+  ## comes to them as its own sites.
   let no = n - ne
-  for i in max(lo, ne + (no*t) div nt) ..< min(hi, ne + (no*(t+1)) div nt): yield i
+  var i = max(lo, (ne*t) div nt)
+  let i1 = min(hi, (ne*(t+1)) div nt)
+  var j = max(lo, ne + (no*t) div nt)
+  let j1 = min(hi, ne + (no*(t+1)) div nt)
+  var odd = false
+  while i < i1 or j < j1:
+    let k0 = if odd: j else: i
+    let k1 = min(k0 + ownChunk, if odd: j1 else: i1)  # below k0 for a block that is done
+    if odd: j = k1 else: i = k1
+    odd = not odd
+    for k in k0 ..< k1: yield k  # one yield: the body of the loop expands once
 
 when backendIsGpu:
   iterator items*[V:static int, T](x: GpuField[V,T]): SiteV[1] =

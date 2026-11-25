@@ -484,4 +484,58 @@ suite "onGpu captures":
   test "a queued kernel on a variable that is copied back stops the compile":
     check not queueSeq()
 
+# The threads of a kernel own the sites of a field in loops over the field
+# and over its subsets (backend/cgfield).
+
+proc ownership[V: static int](lo: Layout[V]; n, ne, a, b: int): int =
+  ## A field view of n outer sites, the first ne even, without storage (the
+  ## loops read no site).  One kernel loops over the field, its even, odd
+  ## and all sites, and the outer sites a..<b, and records the thread of
+  ## each index it visits and the visits of each thread.  The result counts
+  ## the loops with more or fewer visits than indices and the indices that
+  ## a loop does not visit, visits outside its range, or gives another
+  ## thread than the loop over the field.
+  const L = (when backendIsGpu or not gpuSimd: V else: 1)  # indices per outer site
+  var x: GpuField[V, float]
+  x.d.n = n
+  x.d.ne = ne
+  let m = n*L
+  let nt = max(m, getMaxThreads())  # at least the threads of the kernel
+  let o = dev(5*m)   # o[q m + k]: 1 + the thread of index k in loop q, 0 for none
+  let c = dev(5*nt)  # c[q nt + t]: the visits of thread t in loop q
+  onGpu(5*nt):
+    for i in gpuRange(5*nt):
+      c[i] = 0.0
+      if i < 5*m: o[i] = 0.0
+  onGpu(m):
+    template visit(s: untyped; q: int) =
+      for e in items(s):
+        o[q*m + e[]] = float(gpuThreadNum + 1)
+        c[q*nt + gpuThreadNum] += 1.0
+    visit(x, 0)
+    visit(x.even, 1)
+    visit(x.odd, 2)
+    visit(x.all, 3)
+    visit(GpuSubField[V, float](f: x, lo: a, hi: b), 4)
+  let ho = host(o, 5*m)
+  let hc = host(c, 5*nt)
+  for q, (r0, r1) in [(0, n), (0, ne), (ne, n), (0, n), (a, b)]:
+    var v = 0.0
+    for t in 0..<nt: v += hc[q*nt + t]
+    if v != float((r1 - r0)*L): inc result
+    for k in 0..<m:
+      let w = ho[q*m + k]
+      if (k >= r0*L and k < r1*L) != (w != 0.0) or (w != 0.0 and w != ho[k]): inc result
+  gpuFree(o)
+  gpuFree(c)
+
+suite "loops over a field and its subsets":
+  test "every index has one thread, the same in every loop":
+    # a layout; no even sites; only even sites; a and b inside chunks;
+    # threads without sites
+    for s in [(lo.nSitesOuter, lo.nEvenOuter, 1, lo.nSitesOuter - 1), (100, 50, 0, 100),
+              (100, 0, 7, 93), (100, 100, 7, 93), (1000, 500, 21, 979), (37, 19, 2, 35),
+              (5, 3, 1, 4)]:
+      check ownership(lo, s[0], s[1], s[2], s[3]) == 0
+
 qexFinalize()
