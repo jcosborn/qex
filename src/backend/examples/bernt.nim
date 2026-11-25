@@ -5,14 +5,14 @@
 ## c = 1 is the layout of rngGpu.  Kernels over the n sites of the layout:
 ##   copy: the loads and stores of gaussian, no draws, the generators unchanged
 ##   uniform: two uniforms per real, the generator work of gaussian
-##   gaussian: ne reals per site, rngGpu.gaussian
-##   randomTAH: 72 reals per site, rngGpu.randomTAH
+##   gaussian: ne = 6 reals per site, as rngGpu.gaussian of a color vector field
+##   randomTAH: 72 reals per site, as rngGpu.randomTAH of 4 matrix fields
 ## For each: the best time per call over reps batches of 4 calls, and the
 ## bytes moved per second, also as a fraction of -peak (GB/s).  The gaussian
 ## draws of each c are checked against those of rngGpu.
-##   -lat  -reps  -ne  -peak
-import qex
-import backend/accel, rng/rngGpu
+##   -lat  -reps  -peak
+import qex, physics/qcdTypes
+import backend/[accel, cgfield], rng/rngGpu
 import base/metaUtils
 import times, strformat
 
@@ -137,6 +137,10 @@ proc run[V: static int](lo: Layout[V]; R: typedesc; name: string; reps, ne: int;
   let n = lo.nSites
   let rv = lo.newRNGFieldV(R, 987654321)
   let x = cast[ptr UncheckedArray[float]](gpuMalloc(max(ne, 72)*n*sizeof(float)))
+  let xv = gpuFieldView(lo, DColorVectorV, x)  # the fields of rngGpu's draws
+  var pv = gpuFieldView(lo, DColorMatrixV, x)
+  pv.d.n = 4*pv.d.n
+  pv.d.ne = 0
   template bench(label: string; bytes: float; call: untyped) =
     var best = 0.0
     for r in 0..<reps:
@@ -149,11 +153,11 @@ proc run[V: static int](lo: Layout[V]; R: typedesc; name: string; reps, ne: int;
   var y0, y = newSeq[float](ne*n)
   block:  # the draws of rngGpu
     var g = newRngGpu(rv)
-    g.gaussian(x, ne)
+    g.gaussian xv
     gpuMemCpyToCpu(addr y0[0], x, y0.len*sizeof(float))
     let sb = float(2*4*rngWords(R))
-    bench("rngGpu gauss", sb + float(8*ne)): g.gaussian(x, ne)
-    bench("rngGpu TAH", sb + float(8*72)): g.randomTAH x
+    bench("rngGpu gauss", sb + float(8*ne)): g.gaussian xv
+    bench("rngGpu TAH", sb + float(8*72)): g.randomTAH pv
     g.free
   template variant(c: static int) =
     const M = chunks(R, c)
@@ -180,7 +184,7 @@ proc run[V: static int](lo: Layout[V]; R: typedesc; name: string; reps, ne: int;
 qexInit()
 let lat = intSeqParam("lat", @[48,48,48,48])
 let reps = intParam("reps", 10)
-let ne = intParam("ne", 6)
+const ne = 6  # reals per site: a color vector, the field that rngGpu.gaussian fills
 let peak = floatParam("peak", 3350)
 let zero = uint32(intParam("zero", 0))  # unknown to the compiler
 let lo = lat.newLayout

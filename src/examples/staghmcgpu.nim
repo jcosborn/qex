@@ -14,7 +14,7 @@
 ##   fermion force and random numbers with the CPU ones on a random gauge
 ##   field, and exits with 1 if one differs beyond rounding
 import qex, gauge, physics/[qcdTypes, stagSolve, stagGpu], gauge/gaugeGpu
-import backend/accel, rng/rngGpu, comms/halogpu
+import backend/[accel, cgfield], rng/rngGpu, comms/halogpu
 import mdevolve
 import times, macros
 
@@ -82,6 +82,8 @@ let mom = gg.newLinks  # momenta
 let g0 = gg.newLinks  # links at the start of the trajectory
 let phi = cast[ptr UncheckedArray[float]](gpuMalloc(6*s.n*sizeof(float)))
 let x = cast[ptr UncheckedArray[float]](gpuMalloc(6*s.n*sizeof(float)))
+let momv = gg.linkField(mom)  # field views of the RNG fills
+let xv = gpuFieldView(lo, DColorVectorV, x)
 
 var spa = initSolverParams()
 spa.r2req = arsq
@@ -162,8 +164,8 @@ if intParam("check", 0) != 0:
     threadBarrier()
     gr.stagPhase
     psi.gaussian rc
-  rgc.randomTAH mom
-  rgc.gaussian(x, 6)
+  rgc.randomTAH momv
+  rgc.gaussian xv
   gg.download(fg, mom)
   var xr = lo.ColorVector()
   gpuMemCpyToCpu(addr xr[0], x, 6*s.n*sizeof(float))
@@ -251,8 +253,8 @@ let rgpu = newRngGpu(r)
 for n in 1..trajs:
   tic()
   let t0 = epochTime()
-  rgpu.randomTAH mom
-  rgpu.gaussian(x, 6)
+  rgpu.randomTAH momv
+  rgpu.gaussian xv
   toc("random")
   gg.copy(g0, gg.u)
   setLinks()

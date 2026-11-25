@@ -30,7 +30,7 @@
 ##   -lat:16,16,16,16  -reps:10  -warm:1 (seconds)  -part:gauge,rng
 ##   -ref:1 (0 skips the CPU references)
 import qex, gauge, physics/qcdTypes
-import backend/accel
+import backend/[accel, cgfield]
 import gauge/gaugeGpu, rng/rngGpu  # the library
 import gaugeGpuArr, rngGpuArr  # the array kernels
 import benchTurns
@@ -139,8 +139,9 @@ proc gaugePart() =
   gl.free
 
 proc rngPart() =
-  ## When the fills of rngGpu take field views, the library's calls of
-  ## randomTAH and gaussian change here, in the checks and in the rows.
+  ## The library fills field views over the arrays of the array kernels'
+  ## layout: the momenta as one field of all links (GpuGauge.linkField),
+  ## the gaussians as a color vector field.
   var ra = lo.newRNGFieldV(RngMilc6, 4321)
   var rl = lo.newRNGFieldV(RngMilc6, 4321)
   var ga = rngGpuArr.newRngGpu(ra)
@@ -150,6 +151,10 @@ proc rngPart() =
   let pl = cast[ptr UncheckedArray[float]](gpuMalloc(m*sizeof(float)))
   let xa = cast[ptr UncheckedArray[float]](gpuMalloc(6*n*sizeof(float)))
   let xl = cast[ptr UncheckedArray[float]](gpuMalloc(6*n*sizeof(float)))
+  var pv = gpuFieldView(lo, DColorMatrixV, pl)
+  pv.d.n = 4*pv.d.n
+  pv.d.ne = 0
+  let xv = gpuFieldView(lo, DColorVectorV, xl)
   let nw = rngWords(RngMilc6)
   memory("rng", nw*n*sizeof(uint32), 2*(m + 6*n)*sizeof(float))
   proc host(d: ptr UncheckedArray[float]; k: int): seq[float] =
@@ -169,22 +174,22 @@ proc rngPart() =
     rankSum(c)
     c
   ga.randomTAH pa
-  gl.randomTAH pl
+  gl.randomTAH pv
   tu.check("random momenta  library vs array  |a-b|^2/|b|^2", rel2(host(pl, m), host(pa, m)), 1e-14)
   tu.check("random momenta  sites whose generators differ", differ(), 0)
   ga.gaussian(xa, 6)
-  gl.gaussian(xl, 6)
+  gl.gaussian xv
   tu.check("gaussian  library vs array  |a-b|^2/|b|^2", rel2(host(xl, 6*n), host(xa, 6*n)), 1e-14)
   tu.check("gaussian  sites whose generators differ", differ(), 0)
   tu.timeHeader
   tu.pair("random momenta"):
     ga.randomTAH pa
   do:
-    gl.randomTAH pl
+    gl.randomTAH pv
   tu.pair("gaussian"):
     ga.gaussian(xa, 6)
   do:
-    gl.gaussian(xl, 6)
+    gl.gaussian xv
   for d in [pa, pl, xa, xl]: gpuFree(d)
   ga.free
   gl.free

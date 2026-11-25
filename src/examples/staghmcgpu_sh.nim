@@ -556,7 +556,7 @@ proc pbp() =
     while pv.len < nr:
       pv.add newVec()
       px.add newVec()
-    for i in 0..<nr: rgpu.u1(pv[i], 6)
+    for i in 0..<nr: rgpu.u1 gpuFieldView(lo, DColorVectorV, pv[i])
     if useBatch and nr > 1:
       var sp = newSeq[SolverParams](nr)
       for i in 0..<nr:
@@ -648,7 +648,7 @@ for n in inittraj+1..inittraj+trajs:
   aggregateTimers()  # before tic: merges the timer records of the earlier trajectories
   tic("traj")
   let tt = epochTime()
-  rgpu.randomTAH mom
+  rgpu.randomTAH gg.linkField(mom)
   gg.copy(g0, gg.u)
   toc("p refresh, save g")
   let p2 = gg.norm2(mom)
@@ -664,7 +664,7 @@ for n in inittraj+1..inittraj+trajs:
       var j0 = 0
       for k in 0..<mass.len:
         if i <= hmasses[k].len:
-          rgpu.gaussian(eta[j0+i], 6)
+          rgpu.gaussian gpuFieldView(lo, DColorVectorV, eta[j0+i])
           running = true
         j0 += hmasses[k].len + 1
       inc i

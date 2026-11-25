@@ -9,7 +9,7 @@
 ## 1 if a check fails.
 ##   -lat: lattice, -rg: ranks per dimension
 import qex, gauge, physics/qcdTypes
-import backend/accel, rng/rngGpu
+import backend/[accel, cgfield], rng/rngGpu
 
 qexInit()
 let lat = intSeqParam("lat", @[8,8,8,8])
@@ -40,8 +40,11 @@ proc rel(a, b: auto): float =
 
 proc gpuDraws(g: auto; v: auto; p: auto) =
   ## v and p from the generators g on the GPU
-  g.gaussian(dv, 6)
-  g.randomTAH dp
+  var pv = gpuFieldView(lo, DColorMatrixV, dp)  # the 4 directions as one field
+  pv.d.n = 4*pv.d.n
+  pv.d.ne = 0
+  g.gaussian gpuFieldView(lo, DColorVectorV, dv)
+  g.randomTAH pv
   gpuMemCpyToCpu(addr v[0], dv, 6*n*sizeof(float))
   for mu in 0..3:
     gpuMemCpyToCpu(addr p[mu][0], addr dp[18*mu*n], 18*n*sizeof(float))

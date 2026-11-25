@@ -1,13 +1,13 @@
 ## The generators of a host RNG field on the GPU, stored like a field of a
 ## SIMD layout lo of V lanes as RNGFieldV: 32-bit word w of the generator
 ## of site k at (k div V)*W*V + w*V + k mod V, W words per generator.  Site k draws the
-## numbers of the host generator at its coordinates, so the kernels below
-## fill device fields as their host versions fill fields of lo.  Works for
-## generators of plain data whose draws are inline procs, which then
-## compile for the device: RngMilc6, MRG32k3a, Philox4x64, Threefry4x64.
+## numbers of the host generator at its coordinates, so the fills below
+## give field views of lo the numbers that the host fills give fields of
+## lo.  Works for generators of plain data whose draws are inline procs,
+## which then compile for the device: RngMilc6, MRG32k3a, Philox4x64,
+## Threefry4x64.
 import qex
-import backend/accel
-import std/math
+import backend/[accel, cgfield]
 
 type RngGpu*[V: static int; R] = object
   lo*: Layout[V]
@@ -64,71 +64,38 @@ proc free*[V: static int; R](g: var RngGpu[V,R]) =
   gpuFree(g.s)
   g.s = nil
 
-proc randomTAH*[V: static int; R](g: RngGpu[V,R]; p: ptr UncheckedArray[float]) =
-  ## p as randomTAH of 4 fields of 3x3 matrices, p in the layout of
-  ## GpuGauge.u: real e = 6a+2b of M_ab (e+1 its imaginary part) of
-  ## direction mu at 18*mu*n + (k div V)*18V + e*V + k mod V
-  let n = g.lo.nSites
-  let s = g.s
-  onGpu(n):
-    for k in gpuRange(n):
-      const s2 = 0.70710678118654752440  # sqrt(1/2)
-      const s3 = 0.57735026918962576450  # sqrt(1/3)
-      var a = rngLoad(s, V, k, R)
-      for mu in 0..3:
-        let o = 18*mu*n + (k div V)*(18*V) + k mod V
-        let r3 = s2 * gaussian(a)
-        let r8 = s2 * s3 * gaussian(a)
-        let r01 = s2 * gaussian(a)
-        let r02 = s2 * gaussian(a)
-        let r12 = s2 * gaussian(a)
-        let i01 = s2 * gaussian(a)
-        let i02 = s2 * gaussian(a)
-        let i12 = s2 * gaussian(a)
-        p[o] = 0.0
-        p[o + V] = r8 + r3
-        p[o + 8*V] = 0.0
-        p[o + 9*V] = r8 - r3
-        p[o + 16*V] = 0.0
-        p[o + 17*V] = -2*r8
-        p[o + 2*V] = r01
-        p[o + 3*V] = i01
-        p[o + 6*V] = -r01
-        p[o + 7*V] = i01
-        p[o + 4*V] = r02
-        p[o + 5*V] = i02
-        p[o + 12*V] = -r02
-        p[o + 13*V] = i02
-        p[o + 10*V] = r12
-        p[o + 11*V] = i12
-        p[o + 14*V] = -r12
-        p[o + 15*V] = i12
-      rngStore(s, V, k, a)
+template fill[V: static int; R](g: RngGpu[V,R]; x: GpuField; fn: untyped) =
+  ## fn(x{i + j l}, a) for each lane i of g.lo in its generator a, for the
+  ## fields j of x in turn: x holds fields of g.lo, l lanes each, one after
+  ## the other.  QEX's site fills draw the numbers of the host fills.  A
+  ## device thread takes a lane, a host thread whole outer sites (`{}`
+  ## stores a lane of a SIMD site through the whole vector).
+  block:
+    const L = when backendIsGpu: 1 else: V
+    let l = g.lo.nSites
+    let k = x.d.n div g.lo.nSitesOuter
+    doAssert k > 0 and k*g.lo.nSitesOuter == x.d.n, "rngGpu: the view holds fields of the layout of the generators"
+    let m = l div L
+    let s = g.s
+    let y = x
+    onGpu(m):
+      for o in gpuRange(m):
+        for c in 0..<L:
+          let i = o*L + c
+          var a = rngLoad(s, V, i, R)
+          for j in 0..<k: fn(y{i + j*l}, a)
+          rngStore(s, V, i, a)
 
-proc gaussian*[V: static int; R](g: RngGpu[V,R]; x: ptr UncheckedArray[float]; ne: int) =
-  ## x as gaussian of a field of ne reals per site in the SIMD layout, real
-  ## c of site k at (k div V)*ne*V + c*V + k mod V
-  let n = g.lo.nSites
-  let s = g.s
-  onGpu(n):
-    for k in gpuRange(n):
-      var a = rngLoad(s, V, k, R)
-      let o = (k div V)*(ne*V) + k mod V
-      for c in 0..<ne: x[o + c*V] = gaussian(a)
-      rngStore(s, V, k, a)
+proc randomTAH*[V: static int; R, T](g: RngGpu[V,R]; x: GpuField[V,T]) =
+  ## x as randomTAH of its fields of 3x3 matrices: for momenta the linkField
+  ## of a GpuGauge, its 4 directions at each site in turn as randomTAH of 4
+  ## fields
+  g.fill(x, randTah3)
 
-proc u1*[V: static int; R](g: RngGpu[V,R]; x: ptr UncheckedArray[float]; ne: int) =
-  ## x as u1 of a field of ne reals per site, in the layout of gaussian:
-  ## complex c = exp(2 pi i u) for each pair of reals, u uniform, as the u1
-  ## of the host generators other than RngFuel
-  let n = g.lo.nSites
-  let s = g.s
-  onGpu(n):
-    for k in gpuRange(n):
-      var a = rngLoad(s, V, k, R)
-      let o = (k div V)*(ne*V) + k mod V
-      for c in 0..<ne div 2:
-        let t = 2.0*PI*float(uniform(a))
-        x[o + 2*c*V] = cos(t)
-        x[o + (2*c+1)*V] = sin(t)
-      rngStore(s, V, k, a)
+proc gaussian*[V: static int; R, T](g: RngGpu[V,R]; x: GpuField[V,T]) =
+  ## x as gaussian of its fields
+  g.fill(x, gaussian)
+
+proc u1*[V: static int; R, T](g: RngGpu[V,R]; x: GpuField[V,T]) =
+  ## x as u1 of its fields of complex numbers
+  g.fill(x, u1)

@@ -1,5 +1,6 @@
 import testutils
 import qex, physics/qcdTypes
+import backend/[accel, cgfield], rng/rngGpu
 
 # RNGFieldV: site i of its layout holds and draws with the generator that
 # newRNGField gives the site of the same coordinates.  Fields of the layout of
@@ -61,5 +62,55 @@ suite "RNGFieldV sites":
   test "MRG32k3a": checkSites(MRG32k3a)
   test "Philox4x64": checkSites(Philox4x64)
   test "Threefry4x64": checkSites(Threefry4x64)
+
+# RngGpu: the fill kernel gives field views at each lane, with QEX's site
+# fills, the numbers of the host fills of an RNGFieldV, and leaves the same
+# generators.  The momenta are one view of the 4 directions, as linkField of
+# a GpuGauge has them.
+
+proc gpuFills(R: typedesc): int =
+  ## gaussian and u1 of color vector fields and randomTAH of a gauge field
+  ## from the generators on the GPU against the host fills: the fields that
+  ## differ beyond rounding and the generators that differ
+  var rv = lo.newRNGFieldV(R, seed)
+  var g = newRngGpu(lo.newRNGFieldV(R, seed))
+  var v, vg, w, wg = lo.ColorVector()
+  var p = lo.newgauge
+  var pg = lo.newgauge
+  threads:
+    v.gaussian rv
+    p.randomTAH rv
+    w.u1 rv
+  let nb = sizeof(v[0])*lo.nSitesOuter  # bytes of a field
+  let mb = sizeof(p[0][0])*lo.nSitesOuter
+  let dv = gpuMalloc(nb)
+  let dp = gpuMalloc(4*mb)
+  var pv = gpuFieldView(lo, typeof(p[0][0]), dp)
+  pv.d.n = 4*pv.d.n
+  pv.d.ne = 0
+  g.gaussian gpuFieldView(lo, typeof(v[0]), dv)
+  gpuMemCpyToCpu(addr vg[0], dv, nb)
+  g.randomTAH pv
+  for mu in 0..3: gpuMemCpyToCpu(addr pg[mu][0], cast[pointer](cast[int](dp) + mu*mb), mb)
+  g.u1 gpuFieldView(lo, typeof(v[0]), dv)
+  gpuMemCpyToCpu(addr wg[0], dv, nb)
+  var rd = lo.newRNGFieldV(R, 1)
+  g.download rd
+  var g0: R
+  let eps = float(epsilon(typeof(gaussian(g0))))
+  if not near(vg, v, eps): inc result
+  if not near(wg, w, eps): inc result
+  for mu in 0..3:
+    if not near(pg[mu], p[mu], eps): inc result
+  if rd.s != rv.s: inc result
+  gpuFree(dv)
+  gpuFree(dp)
+  g.free
+
+suite "RngGpu fills of field views":
+  test "RngMilc6": check gpuFills(RngMilc6) == 0
+  test "MRG32k3a": check gpuFills(MRG32k3a) == 0
+  test "Philox4x64": check gpuFills(Philox4x64) == 0
+  test "Threefry4x64": check gpuFills(Threefry4x64) == 0
 
 qexFinalize()

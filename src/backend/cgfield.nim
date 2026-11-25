@@ -85,6 +85,14 @@ proc `[]=`*[T;V,L:static int](r: GpuField[V,T], i: SiteV[L], x: auto) =
     let v = i[] mod V
     r.p[][s][asSimd(v)] = x
 
+template `{}`*(x: GpuField; i: int): untyped =
+  ## lane i of x, lane i mod V of outer site i div V, as `{}` of a Field: a
+  ## site of one lane with every backend, for code that works lane by lane
+  ## (the RNG fills, one generator per lane).  With SIMD sites on the CPU a
+  ## store to it loads and stores the whole vector: a kernel that writes
+  ## lanes gives the lanes of an outer site to one thread.
+  x[SiteV[1](i)]
+
 # In a kernel each thread owns a fixed share of the sites of a field, and the
 # loops over the field and over its subsets visit only those sites, so a
 # kernel may run statements one after the other that read and write the
