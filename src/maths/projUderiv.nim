@@ -94,7 +94,10 @@ proc sylsolveN2*(x: var Mat1, a: Mat2, c: Mat3) =
       break
 
 proc sylsolve*(x: var Mat1, a: Mat2, c: Mat3) =
-  ## solves A X + X A = C for X
+  ## solves a x + x a = c for x.  3x3: the closed form divides by tr a, det a
+  ## and tr a tr adj a - det a = (l1+l2)(l1+l3)(l2+l3), l the eigenvalues of a;
+  ## a must be positive definite, as (m^+ m)^1/2 of projectUderiv is.  x is
+  ## written before the last read of c: x and c must be distinct.
   const nc = x.nrows
   when nc==1:
     x[0,0] := c[0,0] / (2*a[0,0])
@@ -120,31 +123,30 @@ proc sylsolve*(x: var Mat1, a: Mat2, c: Mat3) =
     x[1,0] := itr * (c10 + idet * (aic10*a11-aic11*a10))
     x[1,1] := itr * (c11 + idet * (aic11*a00-aic10*a01))
   elif nc==3:
-    var ad {.noInit.}: type(a)
-    adjugate(ad, a)
+    # for d = adj a, t = tr a, s = tr d, r = det a, c2 = 1/(2 (s t - r)):
+    #   x = c2 ((s + t^2) c + (t/r) d c d + a c a - d c - c d - t (a c + c a))
+    # with A = a - t and D = d - r/t:
+    #   A c A = a c a - t (a c + c a) + t^2 c
+    #   (t/r) D c D = (t/r) d c d - d c - c d + (r/t) c
+    #   x = c2 ((s - r/t) c + A c A + (t/r) D c D)
+    # four products; at most A, D, c and two products live
+    var at {.noInit.}, dt {.noInit.}, v {.noInit.}, w {.noInit.}: evalType(a)
+    adjugate(dt, a)
     let t = a[0,0] + a[1,1] + a[2,2]
-    let s = ad[0,0] + ad[1,1] + ad[2,2]
-    let r = a[0,0]*ad[0,0] + a[0,1]*ad[1,0] + a[0,2]*ad[2,0]
-    var ac {.noInit.}: type(a)
-    var ca {.noInit.}: type(a)
-    var aca {.noInit.}: type(a)
-    var adc {.noInit.}: type(a)
-    var cad {.noInit.}: type(a)
-    var adcad {.noInit.}: type(a)
-    mul(ac, a, c)
-    mul(ca, c, a)
-    mul(aca, ac, a)
-    mul(adc, ad, c)
-    mul(cad, c, ad)
-    mul(adcad, adc, ad)
+    let s = dt[0,0] + dt[1,1] + dt[2,2]
+    let r = a[0,0]*dt[0,0] + a[0,1]*dt[1,0] + a[0,2]*dt[2,0]
     let c2 = 1/(2*(s*t-r))
-    let c0 = c2*(s+t*t)
-    let c1 = c2*(t/r)
-    let c4 = c2*(t)
+    let rt = r/t
+    at := a
     for i in 0..2:
-      for j in 0..2:
-        x[i,j] := c0*c[i,j] + c1*adcad[i,j] + c2*(aca[i,j]-adc[i,j]-cad[i,j]) -
-                  c4*(ac[i,j]+ca[i,j])
+      at[i,i] -= t
+      dt[i,i] -= rt
+    mul(v, at, c)
+    mul(w, v, at)
+    x := (c2*(s-rt))*c + c2*w
+    mul(v, dt, c)
+    mul(w, v, dt)
+    x += (c2*t/r)*w
   else:
     sylsolveN(x, a, c)
 
