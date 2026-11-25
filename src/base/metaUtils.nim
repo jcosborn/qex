@@ -95,7 +95,13 @@ proc replaceNonDeclSym(b,s,r: NimNode, extra:NimNodeKind = nnkEmpty): NimNode =
       if n.eqIdent ss: checkSym n
     of nnkIdentDefs, nnkConstDef:
       for i in 0..<n.len-2:
+        let x = if n[i].kind == nnkPragmaExpr: n[i][0] else: n[i]
+        if x.eqIdent ss: declSyms.add x
+      find n[^1]
+    of nnkForStmt:
+      for i in 0..<n.len-2:  # the loop variables
         if n[i].eqIdent ss: declSyms.add n[i]
+      find n[^2]
       find n[^1]
     of nnkExprColonExpr:
       find n[1]
