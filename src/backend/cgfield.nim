@@ -28,13 +28,16 @@ proc gpuFlagsIncl*(x: Field, f: set[gmFlags]) =
 
 proc bytes*[T:GpuField](x: T): int = x.n * sizeof(T.T)
 
+# A device kernel reads a site lane by lane, also with V = 1: there the
+# element type of the view is gpuType's array of one lane, which lacks QEX's
+# operators (norm2 of expAH, for one).
 template index*[T;V,L:static int](X: typedesc[GpuField[V,T]], I: typedesc[SiteV[L]]): typedesc =
-  when V == L:
+  when V == L and not backendIsGpu:
     ptr T
   else:
     index(T, Simd[int])
 template `[]`*[T;V,L:static int](x: GpuField[V,T], i: SiteV[L]): auto =
-  when V == L:
+  when V == L and not backendIsGpu:
     x.p[][i[]]
   else:
     let s = i[] div V
@@ -42,7 +45,7 @@ template `[]`*[T;V,L:static int](x: GpuField[V,T], i: SiteV[L]): auto =
     x.p[][s][asSimd(v)]
 
 proc `[]=`*[T;V,L:static int](r: GpuField[V,T], i: SiteV[L], x: auto) =
-  when V == L:  # a whole site, also the one lane of V = 1
+  when V == L and not backendIsGpu:  # a whole SIMD site
     r.p[][i[]] := x
   else:
     let s = i[] div V
