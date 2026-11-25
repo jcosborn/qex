@@ -204,7 +204,7 @@ proc projectUderivGeneral(r: var Mat1, u: Mat2, x: Mat3, chain: Mat4) =
   ##   u     [MatrixArray[N,N,T]]: unitary projection of x
   ##   x     [MatrixArray[N,N,T]]: matrix that has been unitarily projected
   ##   chain [MatrixArray[N,N,T]]: backprop accumulation
-  var y, z, t1, t2 {.noinit.}: Mat1
+  var y {.noinit.}, z {.noinit.}, t1 {.noinit.}, t2 {.noinit.}: Mat1
   t1.inverse(x)
   z := t1*u
   y.inverse(z)

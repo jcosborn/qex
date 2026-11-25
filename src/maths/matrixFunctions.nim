@@ -370,7 +370,7 @@ proc projectUderiv*(r: var Mat1, u: Mat2, x: Mat3, chain: Mat4, eps = 1e-20) =
   # Y = sqrt(X'X)
   # Z = (X'X)^{-1/2}
   # F = C Z - z (Cd U + Ud C) z (dY/dX)
-  var y, z, t1, t2: Mat1
+  var y {.noInit.}, z {.noInit.}, t1 {.noInit.}, t2 {.noInit.}: Mat1
   #y := x.adj * u
   #inverse(z, y)
   projectUrsqrt(z, x)
