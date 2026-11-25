@@ -389,10 +389,29 @@ to select 128 or 256 registers per kernel.
   cflagsspeed:"-O3 -march=native" cppflagsspeed:"-O3 -march=native" \
   cppflagsalways:"-g -fsycl -fsycl-targets=spir64_gen" \
   ldppflags:"-g -O3 -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend '-device pvc' -ftarget-register-alloc-mode=pvc:large -ldl" \
-  env:"OMPFLAG=-fiopenmp" simd:auto vlen:8 nimargs:'@["-d:Backend=SYCL"]'
+  env:"OMPFLAG=-fiopenmp" env:"IGC_DisableRecompilation=1" \
+  simd:auto vlen:8 nimargs:'@["-d:Backend=SYCL"]'
 ```
 
 The C++ MPI wrapper must invoke icpx.
+
+`IGC_DisableRecompilation=1` makes the device compiler (IGC) keep its
+first attempt for every kernel. The `env:` entries reach the environment
+of the C++ compiler and the linker, and with `spir64_gen` the linker runs
+IGC. By default IGC compiles a kernel a second time when its first attempt
+spills, this time with loops kept and arrays in memory, and takes the
+attempt with less spill. icpx compiles SYCL device code without unrolling
+loops, so the matrix temporaries of QEX's operators reach IGC as arrays
+indexed in loops, and the second attempt keeps them in private memory.
+On PVC a link update with QEX's `expAH` in field code took 12 times the
+time of the same kernel with the variable (92 KB of private memory per
+hardware thread). With the variable one 16^4 trajectory of
+`staghmcgpu_sh` took 0.4% longer, within the spread of three runs:
+`actionA` and `plaqs` took 0.86 and 0.88 of their time, HYP's `reunit`
+1.26. A build without `-fsycl-targets` carries SPIR-V, which IGC compiles
+when the program runs: set the variable in the run environment there.
+OpenMP offload builds for Intel GPUs go through the same compiler, and the
+variable acts on them in the same way.
 
 ### CUDA with clang
 
