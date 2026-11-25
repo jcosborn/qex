@@ -449,6 +449,7 @@ proc boxCheck(lo: auto; sites: static bool): int =
   let u = dev(nfl*18*n)
   gpuMemCpyToGpu(u, addr hu[0], hu.len*sizeof(float))
   var hh: array[nfl, seq[float]]  # their halos in the layout of fields
+  var hv = GpuHalos[V,GT](f: gpuFieldView(lo, ST, u))  # the fields with their halos, for kernels
   when sites:
     var w1 = newSeq[int](nd)
     for d in 0..<nd: w1[d] = 1
@@ -460,6 +461,8 @@ proc boxCheck(lo: auto; sites: static bool): int =
       hq[q] = makeHalo(hl, RawField[V,ST](p: cast[ptr UncheckedArray[ST]](addr u[18*q*n])), ST)
       hq[q].update(hm, c)
       hh[q] = host(cast[ptr UncheckedArray[float]](addr hq[q].halo[0]), 18*V*(hl.nExt - hl.nOut))
+      hv.h[q] = cast[ptr UncheckedArray[GT]](addr hq[q].halo[0])
+    hv.nh = hl.nExt - hl.nOut
   else:
     var (b, gm, rev) = laneBox(lo)
     let nbo = b.nb div V
@@ -470,6 +473,8 @@ proc boxCheck(lo: auto; sites: static bool): int =
       ex[q].start
       ex[q].wait
       hh[q] = host(ex[q].rbuf, 18*ex[q].nrecv)
+      hv.h[q] = cast[ptr UncheckedArray[GT]](ex[q].rbuf)
+    hv.nh = nbo - lo.nSitesOuter
   let nbl = V*nbo  # box lanes
   template val(q, e: int; r: int): float =
     (if e < n: hu[q*18*n + (e div V)*18*V + r*V + e mod V]
@@ -626,8 +631,42 @@ proc boxCheck(lo: auto; sites: static bool): int =
       if acc[l*(nd+1) + r] != want: inc result
   c.barrier
   rx.free
+  # kernels: the fields read through their views at every box site; on
+  # ord, the values of field q at x+q, filled; on the local sites, those at
+  # x-q
+  const L = when sites: V else: 1
+  let m = b.nb
+  let rv = GpuFields[V,GT](f: gpuFieldView(lo, ST, bf), st: nbo)
+  onGpu(m):
+    for i in gpuRange(m):
+      let e = SiteV[L](i)
+      for q in 0..<nf: rv[q][e] := hv[q][e]
+  let h1 = host(bf, nf*18*nbl)
+  forBox(b, nf, q, e):
+    let f = b.nbrFwd(q, e)
+    if f.valid: rv[q][e] := hv[q][f]
+    else: rv[q][e] := 0
+  b.fill(rv, nf)
+  let h2 = host(bf, nf*18*nbl)
+  let lf = dev(2*18*n)
+  let lv = GpuFields[V,GT](f: gpuFieldView(lo, ST, lf), st: lo.nSitesOuter)
+  forLocal(b, 2, q, e):
+    lv[q][e] := hv[q][b.nbrBck(q, e)]
+  let h3 = host(lf, 2*18*n)
+  for q in 0..<nf:
+    for e in 0..<nbl:
+      if xb[e].len > 0:
+        let o = ((q*nbo + e div V)*18)*V + e mod V
+        let ol = ((q*lo.nSitesOuter + e div V)*18)*V + e mod V
+        let y = shift(xb[e], q, 1)
+        for r in 0..<18:
+          if h1[o + r*V] != coordVal(xb[e], q, r): inc result
+          if h2[o + r*V] != (if stays(xb[e], q, 1): coordVal(y, q, r) else: 0.0): inc result
+          if e < n and q < 2 and h3[ol + r*V] != coordVal(shift(xb[e], q, -1), q, r): inc result
+  c.barrier  # the peers read the halos
   when not sites:
     for q in 0..<nfl: ex[q].free
+  gpuFree(lf)
   gpuFree(cf)
   gpuFree(bf)
   gpuFree(u)

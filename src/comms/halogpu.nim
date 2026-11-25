@@ -809,6 +809,89 @@ proc fill*[L, V: static int; T](b: GpuBox[L]; x: GpuFields[V,T]; nf: int) =
         let k = j - q*nc
         setLanes(s[q*st + cp[3*k]], s[q*st + cp[3*k+1]], cp[3*k+2])
 
+type
+  GpuHalos*[V: static int; T] = object
+    ## The 4 link fields of one allocation, f.n outer sites each, with the
+    ## halo storage of each: x[mu] is the view of direction mu with its halo.
+    f*: GpuField[V,T]  # direction 0
+    h*: array[4, ptr UncheckedArray[T]]
+    nh*: int  # outer sites of a halo
+  GpuHaloView*[V: static int; T] = object
+    ## A field of n outer sites at f with its halo at h: outer site i < n at
+    ## f[i], i >= n at h[i-n].  Three members, as kernels build it at every
+    ## x[mu][e] of GpuHalos.
+    f*, h*: ptr UncheckedArray[T]
+    n*: int
+
+template `[]`*[V: static int; T](x: GpuHalos[V,T]; mu: int): GpuHaloView[V,T] =
+  ## the view of direction mu; its halo by selects, without an array that a
+  ## kernel would index at run time
+  GpuHaloView[V,T](f: cast[ptr UncheckedArray[T]](cast[int](x.f.d.p) + mu*x.f.d.n*sizeof(T)),
+                   h: (if mu == 0: x.h[0] elif mu == 1: x.h[1] elif mu == 2: x.h[2] else: x.h[3]),
+                   n: x.f.d.n)
+
+template `[]`*[V: static int; T; L: static int](x: GpuHaloView[V,T]; e: SiteV[L]): untyped =
+  ## site e: a whole SIMD site with V = L on the CPU backend, else a lane
+  when V == L and not backendIsGpu:
+    cast[ptr T](if e[] < x.n: cast[int](x.f) + e[]*sizeof(T) else: cast[int](x.h) + (e[] - x.n)*sizeof(T))[]
+  else:
+    cast[ptr T](if e[] div V < x.n: cast[int](x.f) + (e[] div V)*sizeof(T)
+                else: cast[int](x.h) + (e[] div V - x.n)*sizeof(T))[][asSimd(e[] mod V)]
+
+template planeSite(i: untyped; np: int; od, q, k: untyped) =
+  ## field q of np and box lane k of thread i: the np fields of the 16 lanes
+  ## of sub-group od[i div (16 np)] in consecutive sub-groups, which then run
+  ## close in time and share the loads of their neighbors in the caches, each
+  ## sub-group still loading 16 consecutive lanes
+  let psB = i div (16*np)
+  let psR = i - psB*(16*np)
+  let q = psR div 16
+  let k = 16*int(od[psB]) + psR - q*16
+
+template forBox*[L: static int](b: GpuBox[L]; np: int; q, e, body: untyped) =
+  ## A kernel of body for the np fields q at each box site e of ord.  Lanes:
+  ## one (q, lane) per thread in sub-groups of 16, the np fields of 16 lanes
+  ## in consecutive sub-groups, in the order of ord; SIMD sites: each site of
+  ## ord, then its np fields.  Body reads the neighbors of e through b, which
+  ## the launch captures.
+  block:
+    let fbO = b.ord
+    when L == 1:
+      let fbN = b.nb
+      let fbM = np*16*b.nc
+      onGpu(fbM, 16):
+        for fbI in gpuRange(fbM):
+          planeSite(fbI, np, fbO, q, fbK)
+          if fbK < fbN:
+            let e = SiteV[1](fbK)
+            body
+    else:
+      let fbC = b.nc
+      onGpu(fbC):
+        for fbI in gpuRange(fbC):
+          let e = SiteV[L](int fbO[fbI])
+          for q in 0..<np: body
+
+template forLocal*[L: static int](b: GpuBox[L]; np: int; q, e, body: untyped) =
+  ## A kernel of body for the np fields q at each local site e, in the order
+  ## of forBox.
+  block:
+    let flN = b.n
+    when L == 1:
+      let flO = b.ord
+      let flM = np*16*((flN + 15) div 16)  # the local sub-groups come first in ord
+      onGpu(flM, 16):
+        for flI in gpuRange(flM):
+          planeSite(flI, np, flO, q, flK)
+          if flK < flN:
+            let e = SiteV[1](flK)
+            body
+    else:
+      onGpu(flN):
+        for flI in gpuRange(flN):
+          let e = SiteV[L](flI)
+          for q in 0..<np: body
+
 proc testPlaq(g:auto) =
   tic "testPlaq"
   let lo = g[0].l
