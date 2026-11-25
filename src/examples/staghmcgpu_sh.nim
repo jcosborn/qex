@@ -21,7 +21,7 @@
 ##   -check:1 first compares the smeared links and the smearing force with
 ##   gauge/hypsmear2 on random links
 import qex, gauge, gauge/[hypsmear, hypsmear2, gaugeGpu, hypGpu], physics/[qcdTypes, stagSolve, stagGpu]
-import backend/accel, rng/rngGpu, comms/halogpu
+import backend/[accel, cgfield], rng/rngGpu, comms/halogpu
 import mdevolve
 import algorithm, math, os, sequtils, strutils, times
 
@@ -307,9 +307,17 @@ for j in 0..<nt:
   phi.add newVec()
   xs.add newVec()
 
-proc zero(v: ptr UncheckedArray[float]; n: int) =
-  onGpu(n):
-    for i in gpuRange(n): v[i] = 0.0
+proc zero(v: ptr UncheckedArray[float]) =
+  ## the links of v, an array like gg.u, to 0
+  let x = gg.linkField(v)
+  onGpu(4*gg.n):
+    x := 0
+
+proc zeroOdd(v: ptr UncheckedArray[float]) =
+  ## the odd sites of v, a vector of stagGpu, to 0
+  let x = gpuFieldView(lo, DColorVectorV, v)
+  onGpu(s.n - s.ne):
+    x.odd := 0
 
 var linksSet = false
 proc setLinks() =
@@ -382,7 +390,7 @@ proc force(p: ptr UncheckedArray[float]; ids: seq[int]; ts: openArray[float]) =
   ## current links, as fforce and smearedOneLinkForce of staghmc_sh
   tic()
   if smear:
-    zero(fF, 4*18*s.n)
+    zero(fF)
     if useBatch: s.outerM(fF, ids.mapIt(xs[it]), ids.mapIt(fscale(it, ts[it])))
     else:
       for j in ids: s.outerM(fF, xs[j], fscale(j, ts[j]))
@@ -447,12 +455,12 @@ proc mdvAll(ts, gs: openarray[float]) =
   # computes them from its copy gg
   if fg:
     if updateGG:
-      zero(fbg, 4*18*s.n)
+      zero(fbg)
       gg.forceA(gc, fbg, -1.0)  # fbg = F
     for o in 0..<order:
       if fgts.len > 0:
         if o > 0: solveTerms(fgts)
-        zero(fbf, 4*18*s.n)
+        zero(fbf)
         force(fbf, fgts, fgs[o].g)
       if updateGG: gg.expUpdate(fbg, -ggs[o].g)
       if fgts.len > 0: gg.expUpdate(fbf, 1.0)
@@ -483,10 +491,9 @@ proc revCheck(evo: auto; h0, ga0, t0: float; fa0: seq[seq[float]]) =
   tic("reversibility")
   gg.copy(grev, gg.u)
   gg.copy(prev, mom)
-  let pm = mom
-  let nl = 4*18*s.n
-  onGpu(nl):
-    for i in gpuRange(nl): pm[i] = -pm[i]
+  let pm = gg.linkField(mom)
+  onGpu(4*gg.n):
+    pm := -pm
   evo.evolve tau
   evo.finish
   let p2 = gg.norm2(mom)
@@ -677,7 +684,7 @@ for n in inittraj+1..inittraj+trajs:
     for k, j in hb: spa[j+1] = sp[k]
   else:
     for j in hb: s.solveM(phi[j], xs[j], -mh(j), spa[j+1], ssp, r2in = r2in, full = true)
-  for j in 0..<nt: zero(cast[ptr UncheckedArray[float]](addr phi[j][6*s.ne]), n6 - 6*s.ne)
+  for j in 0..<nt: zeroOdd(phi[j])
   toc("init")
   var f2 = faction()
   toc("fa solve 1")
