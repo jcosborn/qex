@@ -4,6 +4,7 @@ export accelbase
 import gpumem
 export gpumem
 import expr
+export expr.GpuRedOp, expr.redMask
 import qex
 
 proc gpuFlagsIncl*(x: seq, f: set[gmFlags]) =
@@ -309,13 +310,16 @@ const sumHost* = 512  # values per sum sumFixed leaves to the host
 template sumOutside(name: string) =
   if numThreads > 1: qexError name, ": called inside a threads block"
 
-proc sumFixed*(r: var openArray[float]; a, w, h: ptr UncheckedArray[float]; m, n: int) =
+proc sumFixed*(r: var openArray[float]; a, w, h: ptr UncheckedArray[float]; m, n: int; mx = 0) =
   ## r[c] = the sum of a[c*n + i] over i < n for c < m, in an order fixed by
   ## n: each level adds the values t, t+T, ..., T = ceil(n/16), in thread t,
-  ## until at most sumHost values remain, which the host adds.  w holds
-  ## m*(n div 15 + 16) reals, the pinned h m*sumHost.  The levels and the
-  ## copy to h queue after the kernels already submitted; one wait covers all.
+  ## until at most sumHost values remain, which the host adds.  Where bit c
+  ## of mx is set (redMask), r[c] is the maximum, which each group starts
+  ## from its first value: n > 0.  w holds m*(n div 15 + 16) reals, the
+  ## pinned h m*sumHost.  The levels and the copy to h queue after the
+  ## kernels already submitted; one wait covers all.
   sumOutside "sumFixed"
+  if n == 0 and mx != 0: qexError "sumFixed: a maximum of no values"
   var src = a
   var cnt = n
   var o = 0  # a local named off would meet system.off of the push pragmas of threadBarrier
@@ -329,9 +333,15 @@ proc sumFixed*(r: var openArray[float]; a, w, h: ptr UncheckedArray[float]; m, n
         let c = k div t1
         let t = k - c*t1
         var acc = 0.0
-        for j in 0..<sumTerms:
-          let i = t + j*t1
-          if i < c0: acc += s[c*c0 + i]
+        if ((mx shr c) and 1) == 0:
+          for j in 0..<sumTerms:
+            let i = t + j*t1
+            if i < c0: acc += s[c*c0 + i]
+        else:
+          acc = s[c*c0 + t]  # t < t1 <= c0
+          for j in 1..<sumTerms:
+            let i = t + j*t1
+            if i < c0 and s[c*c0 + i] > acc: acc = s[c*c0 + i]
         d[c*t1 + t] = acc
     src = d
     o += m*t1
@@ -339,8 +349,12 @@ proc sumFixed*(r: var openArray[float]; a, w, h: ptr UncheckedArray[float]; m, n
   gpuMemCpyToCpuAsync(h, src, m*cnt*sizeof(float))
   gpuWaitAsync()
   for c in 0..<m:
-    r[c] = 0.0
-    for i in 0..<cnt: r[c] += h[c*cnt + i]
+    if ((mx shr c) and 1) == 0:
+      r[c] = 0.0
+      for i in 0..<cnt: r[c] += h[c*cnt + i]
+    else:
+      r[c] = h[c*cnt]
+      for i in 1..<cnt: r[c] = max(r[c], h[c*cnt + i])
 
 # Exact sums.  A kernel adds each term to an integer accumulator with atomic
 # adds: integer adds commute, so the sum does not depend on the order of the
@@ -577,12 +591,14 @@ template gpuSum*(i: untyped; n: SomeInteger; m: static int; body: untyped): arra
 when backendIsGpu:
   type
     GpuSum*[T] = ref object
-      ## The sum of the values the threads of a kernel hand to reduce, each
-      ## once; T is float or an array of floats.  The device keeps the value
-      ## of every thread and value adds them in an order fixed by the thread
+      ## The values the threads of a kernel hand to reduce, each once,
+      ## combined per component of T, a float or an array of floats, with a
+      ## sum or a maximum (GpuRedOp).  The device keeps the value of every
+      ## thread and value combines them in an order fixed by the thread
       ## count (sumFixed).  A kernel that names a GpuSum launches outside
       ## threads blocks.
       n: int  # threads it has room for
+      mx*: int  # bit c: component c is a maximum (redMask)
       nt: int  # threads of the last kernel
       p: ptr UncheckedArray[float]  # device: [m][nt] values, then the workspace of sumFixed
       h: ptr UncheckedArray[float]  # pinned host block of sumFixed
@@ -595,12 +611,17 @@ when backendIsGpu:
   template sumLen(T: typedesc): int =
     when T is array: len(T) else: 1
 
-  proc newGpuSum*[T](n: int): GpuSum[T] =
-    ## for kernels of up to n threads
+  proc newGpuRed*[T](n: int; ops: openArray[GpuRedOp]): GpuSum[T] =
+    ## for kernels of up to n threads; ops: the operation of each component
+    ## of T, sums past its end
     const m = sumLen(T)
-    result = GpuSum[T](n: n)
+    result = GpuSum[T](n: n, mx: redMask(ops))
     result.p = cast[ptr UncheckedArray[float]](gpuMalloc((m*n + m*(n div 15 + 16))*sizeof(float)))
     result.h = cast[ptr UncheckedArray[float]](gpuMallocHost(m*sumHost*sizeof(float)))
+
+  proc newGpuSum*[T](n: int): GpuSum[T] =
+    ## every component a sum
+    newGpuRed[T](n, [])
 
   proc free*(x: GpuSum) =
     ## the device and host blocks; a second call does nothing
@@ -619,8 +640,11 @@ when backendIsGpu:
   template fromGpu*(x: GpuSum, g: GpuSumView) = discard
   template gpuResident*[T](x: typedesc[GpuSum[T]]): bool = true
 
-  template reduce*[T](gs: GpuSumView[T], x: T) =
-    ## in a kernel, once in every thread: the value of the thread
+  template reduce*[T](gs: GpuSumView[T], x: T; has = true) =
+    ## in a kernel, once in every thread: the value of the thread.  A device
+    ## counts the value of every thread, also with has = false (only the CPU
+    ## backend reads has, for a host thread without sites), so a kernel with
+    ## a maximum gives every device thread a value: one lane per thread.
     let gpuSumV = x
     when T is array:
       for c in 0..<gpuSumV.len:
@@ -629,11 +653,12 @@ when backendIsGpu:
       gs.p[int(gpuThreadNum)] = float(gpuSumV)
 
   proc value*[T](x: GpuSum[T]): T =
-    ## the sum of the last kernel; waits for it
+    ## the reduction of the last kernel; waits for it.  A maximum needs a
+    ## kernel of one thread at least.
     if not x.valid:
       const m = sumLen(T)
       var r: array[m, float]
-      sumFixed(r, x.p, cast[ptr UncheckedArray[float]](addr x.p[m*x.nt]), x.h, m, x.nt)
+      sumFixed(r, x.p, cast[ptr UncheckedArray[float]](addr x.p[m*x.nt]), x.h, m, x.nt, x.mx)
       when T is array:
         for c in 0..<m: x.val[c] = r[c]
       else:

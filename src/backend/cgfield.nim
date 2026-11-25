@@ -158,37 +158,58 @@ proc adj*[X:SomeGpuField](x: X): GpuFieldExpr["adj",(X,)] = result.args = (x,)
 template lanes(x: GpuField): int = x.n*x.V
 template lanes(x: GpuSubField): int = (x.hi - x.lo)*x.f.V
 
-var viewSum: GpuSum[float]  # of the sums of field views
-var viewSumN = 0  # the threads it has room for, the largest launch so far
+proc viewRed[N: static int](n: int; ops: array[N, GpuRedOp]): GpuSum[array[N, float]] =
+  ## the GpuSum of siteRed for N values, one for each N, with room for the
+  ## largest launch so far
+  var s {.global.}: GpuSum[array[N, float]]
+  var sn {.global.} = 0  # the threads s has room for
+  if sn < n:
+    if sn > 0: s.free
+    s = newGpuSum[array[N, float]](n)
+    sn = n
+  s.mx = redMask(ops)
+  s
 
-template siteSum(x: GpuField|GpuSubField; e, body: untyped): float =
-  ## outside kernels and threads blocks: the sum of body over the sites e of
-  ## x and the ranks, in an order fixed by the thread count of the kernel
-  ## (GpuSum)
+template siteRed*[N: static int](x: GpuField|GpuSubField; e: untyped; ops: array[N, GpuRedOp];
+                                body: untyped): array[N, float] =
+  ## Outside kernels and threads blocks: body gives an array[N, float] of
+  ## the values of site e (sums or maxima over its lanes), and the result
+  ## combines them over the sites of x and the ranks, component c with
+  ## ops[c].  Sums in an order fixed by the thread count (GpuSum), one lane
+  ## per device thread.  A maximum needs sites of x on every rank.  Body may
+  ## also write site e of fields, as the statements of a kernel do.
   block:
     let gpuX = x
     let gpuL = lanes(gpuX)
-    if viewSumN < gpuL:
-      if viewSumN > 0: viewSum.free
-      viewSum = newGpuSum[float](gpuL)
-      viewSumN = gpuL
-    let gpuS = viewSum
+    let gpuS = viewRed[N](gpuL, ops)
+    let gpuM = gpuS.mx
     onGpu(gpuL):
-      var s = 0.0
-      for e in items(gpuX): s += simdSum(body)
-      gpuS.reduce s
+      var a: array[N, float]
+      var has = false
+      for e in items(gpuX):
+        let v: array[N, float] = body
+        for c in 0..<N:
+          if ((gpuM shr c) and 1) == 0: a[c] += v[c]
+          elif not has or v[c] > a[c]: a[c] = v[c]
+        has = true
+      gpuS.reduce(a, has)
     var r = gpuS.value
-    getDefaultComm().allReduce(r)
+    let gpuC = getDefaultComm()
+    if gpuM == 0: gpuC.allReduce(addr r[0], N)
+    else:
+      for c in 0..<N:
+        if ((gpuM shr c) and 1) == 0: gpuC.allReduce(r[c])
+        else: gpuC.allReduceMax(r[c])
     r
 
 proc norm2*(x: GpuField|GpuSubField): float =
   ## outside kernels and threads blocks: |x|^2 over the sites and the ranks
-  siteSum(x, e, norm2(x[e]))
+  siteRed(x, e, [roSum], [float(simdSum(norm2(x[e])))])[0]
 
 proc redot*(x: GpuField|GpuSubField; y: GpuField2|GpuSubField2): float =
   ## outside kernels and threads blocks: Re (x, y) over the sites of x and
   ## the ranks
-  siteSum(x, e, redot(x[e], y[e]))
+  siteRed(x, e, [roSum], [float(simdSum(redot(x[e], y[e])))])[0]
 
 template assignOp(op: untyped) =
   template op*(r: GpuField|GpuSubField; x: SomeGpuField|SomeNumber) =

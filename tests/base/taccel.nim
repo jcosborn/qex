@@ -320,4 +320,41 @@ suite "backend/accel":
       echo "lattice ", lo.physGeom, "  ranks ", lo.rankGeom, "  lanes ", lo.innerGeom
       check checkHalo(lo, 3) == 0
 
+# sumFixed with maxima: the components whose bit of mx is set.
+
+proc maxima(): int =
+  ## mismatches of sumFixed with sums and maxima of m components at the
+  ## sizes where its levels change: values -(1 + (7919 i + 5 c) mod n),
+  ## whose largest, -1, lies at another i for each c and n, for a maximum,
+  ## and i + 1 + c/2 for a sum
+  let hb = cast[ptr UncheckedArray[float]](gpuMallocHost(8*sumHost*sizeof(float)))
+  for n0 in [1, 15, 16, 17, 511, 512, 513, 8193]:
+    for (m0, mx0) in [(1, 1), (2, 2), (3, 5), (8, 0b1011_0010)]:
+      let n = n0  # the loop variables point into the host array, the kernels need values
+      let m = m0
+      let mx = mx0
+      let a = dev(m*n)
+      let w = dev(m*(n div 15 + 16))
+      onGpu(m*n):
+        for k in gpuRange(m*n):
+          let c = k div n
+          let i = k - c*n
+          if ((mx shr c) and 1) != 0: a[k] = -float(1 + (7919*i + 5*c) mod n)
+          else: a[k] = float(i + 1) + 0.5*float(c)
+      var r = newSeq[float](m)
+      sumFixed(r, a, w, hb, m, n, mx)
+      var bad = 0
+      for c in 0..<m:
+        let want = if ((mx shr c) and 1) != 0: -1.0 else: float(n*(n+1) div 2) + 0.5*float(c*n)
+        if r[c] != want: inc bad
+      if bad != 0: echo "sumFixed maxima n ", n, " m ", m, ": ", r
+      result += bad
+      gpuFree(a)
+      gpuFree(w)
+  gpuFreeHost(hb)
+
+suite "sumFixed with maxima":
+  test "sums and maxima of several components":
+    check maxima() == 0
+
 qexFinalize()

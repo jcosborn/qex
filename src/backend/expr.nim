@@ -34,6 +34,15 @@ template hostBack*(hp: untyped): untyped =
     for p in fields(ps): hostFromGpu(p[0], p[1])
   back
 
+type GpuRedOp* = enum
+  ## how a reduction (GpuSum) combines the values of a component
+  roSum, roMax
+
+proc redMask*(ops: openArray[GpuRedOp]): int =
+  ## bit c set: component c is a maximum (c < 63)
+  for c, o in ops:
+    if o == roMax: result = result or (1 shl c)
+
 var gpuLaunchThreads* = 0
   ## The threads of the kernel being launched, for the toGpu of objects that
   ## hold a value per thread (GpuSum); written by the launching thread.

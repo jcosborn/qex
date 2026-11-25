@@ -1,4 +1,4 @@
-import base/[threading, profile]
+import base/[threading, profile, qexInternal]
 import backend/expr
 import base/metaUtils
 import macros, strutils
@@ -145,20 +145,47 @@ template onGpu*(body: untyped) = gpuKernel(2, 0, 0, body)
 template onGpu*(n, body: untyped) = gpuKernel(2, n, 0, body)
 template onGpu*(n, sub, body: untyped) = gpuKernel(2, n, sub, body)
 
-type GpuSum*[T] = object
-    ## The sum of the values the threads of a kernel hand to reduce, each
-    ## once: here the sum over the host threads.
-    val: T
+type GpuSum*[T] = ref object
+    ## The values the threads of a kernel hand to reduce, each once,
+    ## combined per component of T with a sum or a maximum (GpuRedOp): here
+    ## over the host threads, in the order of their numbers.
+    mx*: int  # bit c: component c is a maximum (redMask)
+    v: seq[T]  # the value of each host thread
+    has: seq[bool]  # whether it handed one
+proc newGpuRed*[T](n: int; ops: openArray[GpuRedOp]): GpuSum[T] =
+  ## for kernels of up to n threads; ops: the operation of each component of
+  ## T, sums past its end
+  let nt = getMaxThreads()
+  GpuSum[T](mx: redMask(ops), v: newSeq[T](nt), has: newSeq[bool](nt))
 proc newGpuSum*[T](n: int): GpuSum[T] =
-  discard
+  ## every component a sum
+  newGpuRed[T](n, [])
 template free*(x: GpuSum) = discard
-template value*(x: GpuSum): auto = x.val
 template toGpu*(x: GpuSum): auto = addr x
 template getGpu*(x: GpuSum, g: ptr GpuSum): auto = g
 template fromGpu*(x: GpuSum, g: ptr GpuSum): auto = discard
 template gpuResident*[T](x: typedesc[GpuSum[T]]): bool = true
 
-proc reduce*[T](gs: ptr GpuSum[T], x: T) =
-  var t = x
-  t.threadSum
-  gs.val = t
+proc reduce*[T](gs: ptr GpuSum[T], x: T; has = true) =
+  ## in a kernel, once in every thread: the value of the thread; has = false
+  ## for a thread without sites, which has none
+  gs[].v[threadNum] = x
+  gs[].has[threadNum] = has
+
+proc value*[T](x: GpuSum[T]): T =
+  ## the reduction of the last kernel over the threads that handed a value,
+  ## from the first one on; a maximum needs one value at least
+  var has = false  # result holds a value
+  for t in 0..<x.v.len:
+    if x.has[t]:
+      if not has: result = x.v[t]
+      else:
+        when T is array:
+          for c in 0..<result.len:
+            if ((x.mx shr c) and 1) == 0: result[c] += x.v[t][c]
+            else: result[c] = max(result[c], x.v[t][c])
+        else:
+          if (x.mx and 1) == 0: result += x.v[t]
+          else: result = max(result, x.v[t])
+      has = true
+  if not has and x.mx != 0: qexError "GpuSum: a maximum of no values"

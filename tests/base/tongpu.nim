@@ -538,4 +538,103 @@ suite "loops over a field and its subsets":
               (5, 3, 1, 4)]:
       check ownership(lo, s[0], s[1], s[2], s[3]) == 0
 
+# Reductions with a sum or a maximum per component (GpuSum, siteRed).
+
+proc reds(lo: Layout): array[4, float] =
+  ## the sums of |a|^2 and |a|^4 and the largest |a|^2 over the sites of a
+  ## field view and the ranks (siteRed) against threads code: relative
+  ## differences; and |y - 2 a|^2 for y = 2 a written by the same kernel
+  var rng = lo.newRNGField(RngMilc6, 4321)
+  var a = lo.ColorMatrix()
+  var b = lo.ColorMatrix()
+  a.gaussian rng
+  let x = toGpu(a)
+  let y = toGpu(b)
+  let k = siteRed(x, e, [roSum, roSum, roMax]):
+    y[e] := 2.0*x[e]
+    let q = norm2(x[e])
+    [simdSum(q), simdSum(q*q), simdMax(q)]
+  result[3] = siteRed(y, e, [roSum], [simdSum(norm2(y[e] - 2.0*x[e]))])[0]
+  var h: array[3, float]
+  threads:
+    var s2, s4, mx = 0.0  # mx: |a|^2 >= 0
+    for e in a:
+      let q = norm2(a[e])
+      s2 += simdSum(q)
+      s4 += simdSum(q*q)
+      mx = max(mx, simdMax(q))
+    threadRankSum(s2)
+    threadRankSum(s4)
+    threadRankMax(mx)
+    threadSingle: h = [s2, s4, mx]
+  for i in 0..2: result[i] = abs(k[i] - h[i])/h[i]
+
+proc redFew(lo: Layout): array[2, float] =
+  ## the largest and the sum of -|a|^2 over the first 3 outer sites of a
+  ## field view and the ranks (siteRed), fewer sites than host threads,
+  ## against host values: relative differences
+  var rng = lo.newRNGField(RngMilc6, 6789)
+  var a = lo.ColorMatrix()
+  a.gaussian rng
+  let x = toGpu(a)
+  type S = typeof(x.even)
+  let s = S(f: x, lo: 0, hi: 3)
+  let k = siteRed(s, e, [roMax, roSum]):
+    let q = -norm2(x[e])
+    [simdMax(q), simdSum(q)]
+  var mx = simdMax(-norm2(a[0]))
+  var sm = 0.0
+  for i in 0..<3:
+    let q = -norm2(a[i])
+    mx = max(mx, simdMax(q))
+    sm += simdSum(q)
+  getDefaultComm().allReduceMax(mx)
+  getDefaultComm().allReduce(sm)
+  [abs(k[0] - mx)/abs(mx), abs(k[1] - sm)/abs(sm)]
+
+proc norm2S(lo: Layout): float =
+  ## |a|^2 of a single precision field view against threads code: the
+  ## relative difference
+  var rng = lo.newRNGField(RngMilc6, 5432)
+  var a = lo.ColorVectorS()
+  a.gaussian rng
+  let k = toGpu(a).norm2
+  var h: float
+  threads:
+    let t = a.norm2
+    threadSingle: h = t
+  abs(k - h)/h
+
+proc redRange(n: int): array[2, float] =
+  ## the sum and the largest of -(i + 1) over i < n through a GpuSum of a
+  ## kernel; the threads without an index hand no value
+  var gs = newGpuRed[array[2, float]](n, [roSum, roMax])
+  onGpu(n):
+    var r: array[2, float]
+    var has = false
+    for i in gpuRange(n):
+      let v = -float(i + 1)
+      r[0] += v
+      if not has or v > r[1]: r[1] = v
+      has = true
+    gs.reduce(r, has)
+  result = gs.value
+  gs.free
+
+suite "reductions":
+  test "sums and a maximum over the sites of a field view":
+    let d = reds(lo)
+    check d[0] <= 1e-13 and d[1] <= 1e-13 and d[2] == 0.0 and d[3] == 0.0
+
+  test "a maximum over fewer sites than threads":
+    let d = redFew(lo)
+    check d[0] == 0.0 and d[1] <= 1e-13
+
+  test "|x|^2 of a single precision field view":
+    check norm2S(lo) <= 1e-6
+
+  test "a sum and a maximum of a kernel, threads without a value":
+    check redRange(3) == [-6.0, -1.0]
+    check redRange(1000) == [-500500.0, -1.0]
+
 qexFinalize()
