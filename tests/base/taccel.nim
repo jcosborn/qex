@@ -1,7 +1,7 @@
 import testutils
 import qex, base/hyper
 import comms/[gather, halo, halogpu]
-import backend/accel
+import backend/[accel, cgfield]
 
 # The kernels of backend/accel, which the CPU backend runs on the host:
 # queued kernels run in order, sumFixed and gpuSum add in an order fixed by
@@ -14,13 +14,9 @@ qexInit()
 proc dev(n: int): ptr UncheckedArray[float] =
   cast[ptr UncheckedArray[float]](gpuMalloc(max(n, 1)*sizeof(float)))
 
-proc host(d: ptr UncheckedArray[float]; n: int): seq[float] =
-  result = newSeq[float](n)
-  if n > 0: gpuMemCpyToCpu(addr result[0], d, n*sizeof(float))
-
-proc host(d: ptr UncheckedArray[int32]; n: int): seq[int32] =
-  result = newSeq[int32](n)
-  if n > 0: gpuMemCpyToCpu(addr result[0], d, n*sizeof(int32))
+proc host[T](d: ptr UncheckedArray[T]; n: int): seq[T] =
+  result = newSeq[T](n)
+  if n > 0: gpuMemCpyToCpu(addr result[0], d, n*sizeof(T))
 
 proc site(lo: auto; e, k: int; o: seq[int32]): int =
   ## global lex index of lane k of outer site e, shifted by o
@@ -420,5 +416,268 @@ proc maxima(): int =
 suite "sumFixed with maxima":
   test "sums and maxima of several components":
     check maxima() == 0
+
+# The box of a rank in both forms, lanes (laneBox) and SIMD sites (siteBox,
+# CPU backend), against the lattice sites behind its indices: those that an
+# exchange of nfl fields of coordinates delivers, as the links of a box.
+
+const nfl = 4
+
+proc coordVal(x: openArray[int]; q, r: int): float =
+  ## real r of field q at lattice site x
+  if r < x.len: float(1000*(q+1) + 1 + x[r]) else: 0.0
+
+proc boxCheck(lo: auto; sites: static bool): int =
+  ## Errors of the box, its table, its classes, fill and the reverse
+  ## exchange, against the coordinates of the box lanes: lane E < n is local
+  ## lane E, lane E >= n holds the halo at E - n (receive position or lane of
+  ## a halo site).
+  const V = lo.V
+  type
+    ST = typeof(lo.ColorMatrix()[0])  # 18 reals a lane
+    GT = gpuType(ST)
+  let nd = lo.nDim
+  let n = lo.nSites
+  let c = lo.comm
+  let me = lo.myrank
+  var x, y = newSeq[int](nd)
+  var hu = newSeq[float](nfl*18*n)  # the fields, [nfl][n div V][18][V]
+  for q in 0..<nfl:
+    for e in 0..<n:
+      for d in 0..<nd: x[d] = lo.coords[d][e]
+      for r in 0..<18: hu[q*18*n + (e div V)*18*V + r*V + e mod V] = coordVal(x, q, r)
+  let u = dev(nfl*18*n)
+  gpuMemCpyToGpu(u, addr hu[0], hu.len*sizeof(float))
+  var hh: array[nfl, seq[float]]  # their halos in the layout of fields
+  when sites:
+    var w1 = newSeq[int](nd)
+    for d in 0..<nd: w1[d] = 1
+    let hl = lo.makeHaloLayout(w1, w1)
+    var (b, hm, rev) = siteBox(hl)
+    let nbo = b.nb  # outer sites of a box field
+    var hq: array[nfl, Halo[typeof(lo), RawField[V,ST], ST]]
+    for q in 0..<nfl:
+      hq[q] = makeHalo(hl, RawField[V,ST](p: cast[ptr UncheckedArray[ST]](addr u[18*q*n])), ST)
+      hq[q].update(hm, c)
+      hh[q] = host(cast[ptr UncheckedArray[float]](addr hq[q].halo[0]), 18*V*(hl.nExt - hl.nOut))
+  else:
+    var (b, gm, rev) = laneBox(lo)
+    let nbo = b.nb div V
+    var ex: array[nfl, GpuHaloEx[float]]
+    for q in 0..<nfl:
+      ex[q] = newGpuHaloEx[float](gm, 18, n, V, c, blocks = true)
+      ex[q].pack(cast[ptr UncheckedArray[float]](addr u[18*q*n]))
+      ex[q].start
+      ex[q].wait
+      hh[q] = host(ex[q].rbuf, 18*ex[q].nrecv)
+  let nbl = V*nbo  # box lanes
+  template val(q, e: int; r: int): float =
+    (if e < n: hu[q*18*n + (e div V)*18*V + r*V + e mod V]
+     else: hh[q][((e - n) div V)*18*V + r*V + (e - n) mod V])
+  var xb = newSeq[seq[int]](nbl)  # coordinates of each box lane, none between the messages
+  for e in 0..<nbl:
+    if val(0, e, 0) != 0.0:
+      for d in 0..<nd: x[d] = int(val(0, e, d)) - 1001
+      xb[e] = x
+      for q in 0..<nfl:
+        for r in 0..<18:
+          if val(q, e, r) != coordVal(x, q, r): inc result
+  proc shift(x: seq[int]; mu, s: int): seq[int] =
+    result = x
+    result[mu] = (x[mu] + s + lo.physGeom[mu]) mod lo.physGeom[mu]
+  proc inReach(y: seq[int]): bool =
+    ## y within one step of the local range in every split direction
+    for d in 0..<nd:
+      if lo.rankGeom[d] > 1:
+        let r = (y[d] - lo.coordmin[d] + lo.physGeom[d]) mod lo.physGeom[d]
+        if r > lo.localGeom[d] and r != lo.physGeom[d] - 1: return false
+    true
+  proc rankOf(y: seq[int]): int = lo.rankIndex(y).rank
+  proc stays(x: seq[int]; mu, s: int): bool =
+    ## lanes: x+s mu of box lane x in the box, by position -1..L in split directions
+    if lo.rankGeom[mu] == 1: return true
+    var p = (x[mu] - lo.coordmin[mu] + lo.physGeom[mu]) mod lo.physGeom[mu]
+    if p == lo.physGeom[mu] - 1: p = -1
+    p + s >= -1 and p + s <= lo.localGeom[mu]
+  # the table: x+-mu of every box site, -1 where it leaves the box
+  let t = host(b.t, 2*nd*b.nb)
+  for e in 0..<b.nb:
+    for mu in 0..<nd:
+      for fb in 0..1:
+        let j = int t[(fb*nd + mu)*b.nb + e]
+        when sites:
+          x.lexCoord(hl.lex[e], hl.outerExt)
+          let inside = if fb == 0: x[mu] < hl.outerExt[mu] - 1 else: x[mu] > 0
+          if inside != (j >= 0) or j != (if fb == 0: hl.nbrFwd(mu, e) else: hl.nbrBck(mu, e)): inc result
+          if j >= 0:
+            for k in 0..<V:
+              if xb[V*j + k] != shift(xb[V*e + k], mu, 1 - 2*fb): inc result
+        else:
+          if xb[e].len == 0:
+            if j != -1: inc result
+          else:
+            let y = shift(xb[e], mu, 1 - 2*fb)
+            if stays(xb[e], mu, 1 - 2*fb) != (j >= 0) or (j >= 0 and xb[j] != y): inc result
+  # SIMD sites: the classes of the halo sites, and the lanes of computing
+  # halo sites that take their values from other lanes (mix): those whose
+  # neighbors in reach the table does not give
+  var kind = newSeq[int](b.nb)  # 1 computing halo site, 2 copy
+  var mixed = newSeq[int](nbl)
+  when sites:
+    let od = host(b.ord, b.nc)
+    let cp = host(b.cpy, 3*b.ncpy)
+    let mx = host(b.mix, 2*b.nmix)
+    let ow = host(b.own, b.nb)
+    for i in 0..<hl.nOut:
+      if od[i] != int32 i: inc result
+    for k in hl.nOut..<b.nc:
+      if od[k] < hl.nOut or kind[od[k]] != 0: inc result
+      else: kind[od[k]] = 1
+    for k in 0..<b.ncpy:
+      let (d, s, p) = (int cp[3*k], int cp[3*k+1], int cp[3*k+2])
+      if d < hl.nOut or kind[d] != 0 or (s >= hl.nOut and kind[s] != 1): inc result
+      else:
+        kind[d] = 2
+        for l in 0..<V:
+          if xb[V*d + l] != xb[V*s + (l xor p)]: inc result
+    for i in hl.nOut..<hl.nExt:
+      if kind[i] == 0: inc result
+    for k in 0..<b.nmix:
+      let (e, l) = (int mx[2*k], int mx[2*k+1])
+      if kind[e div V] != 1 or xb[e] != xb[l] or (l >= n and kind[l div V] != 1): inc result
+      inc mixed[e]
+    for k in 0..<b.nmix:
+      if mixed[mx[2*k+1]] != 0: inc result  # a source takes its value from a lane
+    for e in n..<nbl:
+      if kind[e div V] == 1:
+        var full = true
+        for mu in 0..<nd:
+          for fb in 0..1:
+            if stays(xb[e], mu, 1 - 2*fb) and t[(fb*nd + mu)*b.nb + e div V] < 0: full = false
+        if mixed[e] != int(not full) or (rankOf(xb[e]) == me and full): inc result
+    for i in 0..<b.nb:
+      var m = false
+      for k in 0..<V: m = m or rankOf(xb[V*i + k]) == me
+      if (ow[i] != 0) != m or b.owns(SiteV[V](i)) != m: inc result
+  # the lanes that compute sites of other ranks: each site in reach once
+  var cnt = newSeq[int](lo.physVol)
+  for e in n..<nbl:
+    if xb[e].len > 0 and (not sites or (kind[e div V] == 1 and mixed[e] == 0)):
+      if rankOf(xb[e]) == me: inc result
+      else: inc cnt[lexIndex(xb[e], lo.physGeom)]
+  for l in 0..<lo.physVol:
+    x.lexCoord(l, lo.physGeom)
+    if cnt[l] != int(inReach(x) and rankOf(x) != me): inc result
+  # fill: a box field computed on ord, wrong in the lanes of mix and not
+  # computed in copies, is right everywhere after it
+  const nf = 3
+  var hf = newSeq[float](nf*18*nbl)
+  for q in 0..<nf:
+    for e in 0..<nbl:
+      if xb[e].len > 0:
+        let i = e div V
+        let v = if kind[i] == 2: -1.0 elif mixed[e] != 0: 0.0 else: 1.0
+        for r in 0..<18:
+          hf[((q*nbo + i)*18 + r)*V + e mod V] = if v == 1.0: coordVal(xb[e], q, r) else: v
+  let bf = dev(nf*18*nbl)
+  gpuMemCpyToGpu(bf, addr hf[0], hf.len*sizeof(float))
+  b.fill(GpuFields[V,GT](f: gpuFieldView(lo, ST, bf), st: nbo), nf)
+  let hg = host(bf, nf*18*nbl)
+  for q in 0..<nf:
+    for e in 0..<nbl:
+      if xb[e].len > 0:
+        for r in 0..<18:
+          if hg[((q*nbo + e div V)*18 + r)*V + e mod V] != coordVal(xb[e], q, r): inc result
+  # the reverse exchange: lane E of rev sends (me + 1)(1, 1 + x) to its owner
+  var hc = newSeq[float](18*nbl)
+  for s in rev:
+    let e = int s.sidx
+    for r in 0..nd:
+      hc[((e div V)*18 + r)*V + e mod V] = float(me + 1)*(if r == 0: 1.0 else: float(1 + xb[e][r-1]))
+  let cf = dev(18*nbl)
+  gpuMemCpyToGpu(cf, addr hc[0], hc.len*sizeof(float))
+  var sl = rev
+  let gr = c.makeGatherMap(sl)
+  let rx = newGpuHaloEx[float](gr, 18, nbl, V, c, blocks = true)
+  rx.pack(cf)
+  rx.start
+  rx.wait
+  let hr = host(rx.rbuf, 18*rx.nrecv)
+  let rp = recvPos(gr, V)
+  var acc = newSeq[float]((nd+1)*n)
+  for k, l in gr.rdest:
+    let p = int rp[k]
+    for r in 0..nd: acc[int(l)*(nd+1) + r] += hr[(p div V)*18*V + r*V + p mod V]
+  var m3 = 1
+  for d in 0..<nd: m3 *= 3
+  for l in 0..<n:  # the ranks whose box holds x: those of x + d, d in {-1, 0, 1}^nd
+    for d in 0..<nd: x[d] = lo.coords[d][l]
+    var rs: seq[int]
+    for k in 0..<m3:
+      var r = k
+      for d in 0..<nd:
+        y[d] = (x[d] + r mod 3 - 1 + lo.physGeom[d]) mod lo.physGeom[d]
+        r = r div 3
+      let rk = rankOf(y)
+      if rk != me and rk notin rs: rs.add rk
+    for r in 0..nd:
+      var want = 0.0
+      for rk in rs: want += float(rk + 1)*(if r == 0: 1.0 else: float(1 + x[r-1]))
+      if acc[l*(nd+1) + r] != want: inc result
+  c.barrier
+  rx.free
+  when not sites:
+    for q in 0..<nfl: ex[q].free
+  gpuFree(cf)
+  gpuFree(bf)
+  gpuFree(u)
+  b.free
+  var r = float result
+  c.allReduce(r)
+  int r
+
+proc boxLayout(nd: int): Layout[VLEN] =
+  ## 4 dimensions: split in the last (2 ranks) or the last two (4 ranks),
+  ## every direction vectorized; 5: split in the first, which is not
+  ## vectorized, and on 4 ranks the last as well
+  let ll = if nd == 4: @[8,8,8,8] else: @[2,4,4,4,4]
+  let ig = if nd == 4: @[2,2,2,2] else: @[1,2,2,2,2]
+  var rg = newSeq[int](nd)
+  for d in 0..<nd: rg[d] = 1
+  if nRanks == 2:
+    rg[if nd == 4: 3 else: 0] = 2
+  elif nRanks == 4:
+    if nd == 4:
+      rg[2] = 2
+      rg[3] = 2
+    else:
+      rg[0] = 2
+      rg[4] = 2
+  elif nRanks > 1:
+    return newLayout(latticeFromLocalLattice(ll, nRanks), VLEN)
+  var lat = ll
+  for d in 0..<nd: lat[d] *= rg[d]
+  newLayout(lat, VLEN, rg, ig)
+
+suite "the box of a rank (comms/halogpu)":
+  test "the box of a rank":
+    for nd in [4, 5]:
+      let lo = boxLayout(nd)
+      echo "lattice ", lo.physGeom, "  ranks ", lo.rankGeom, "  lanes ", lo.innerGeom
+      check boxCheck(lo, false) == 0
+      when backendIsCpu:
+        check boxCheck(lo, true) == 0
+
+  test "a box that would hold a site twice":
+    if nRanks in [2, 4]:  # local extent 1 in direction 0, split over 2 ranks
+      var rg = @[2, 1, 1, 1, 1]
+      if nRanks == 4: rg[4] = 2
+      let lo = newLayout(@[2, 4, 4, 4, 4*rg[4]], VLEN, rg, @[1, 2, 2, 2, 2])
+      expect ValueError:
+        discard laneBox(lo)
+      when backendIsCpu:
+        let hl = lo.makeHaloLayout(@[1, 1, 1, 1, 1], @[1, 1, 1, 1, 1])
+        expect ValueError:
+          discard siteBox(hl)
 
 qexFinalize()

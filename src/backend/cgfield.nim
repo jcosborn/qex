@@ -19,8 +19,22 @@ type
     ## an expression of fields and numbers in a kernel, evaluated at a site
     args*: A
   SomeGpuField* = GpuField | GpuSubField | GpuFieldExpr
+  GpuFields*[V:static int, T] = object
+    ## fields of one allocation: field q lies st outer sites after field 0,
+    ## so that a kernel computes the view of a run time q from one pointer
+    f*: GpuField[V,T]  # field 0
+    st*: int
 template n*(x: GpuField): auto = x.d.n
 template p*(x: GpuField): auto = x.d.p
+
+# The views compute their pointers from integers: with `addr x.f.d.p[i]` Nim
+# would copy the operands before x[q][e] in a call, whole sites, as it takes
+# an address as a possible write and keeps the order of evaluation.
+
+template `[]`*[V:static int, T](x: GpuFields[V,T]; q: int): GpuField[V,T] =
+  ## the view of field q
+  GpuField[V,T](d: GpuFieldData[V,T](n: x.f.d.n, ne: x.f.d.ne,
+    p: cast[ptr UncheckedArray[T]](cast[int](x.f.d.p) + q*x.st*sizeof(T))))
 proc gpuFlagsExcl*(x: Field, f: set[gmFlags]) =
   gpuMemFlagsExcl(addr x[0], f)
 proc gpuFlagsIncl*(x: Field, f: set[gmFlags]) =

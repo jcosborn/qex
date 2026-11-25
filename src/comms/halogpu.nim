@@ -3,9 +3,10 @@ import physics/qcdTypes
 import backend/[accel,cpugpu,cgfield]
 import bench/commonBench
 import parseUtils
-import std/[nativesockets, hashes, sets]
+import std/[algorithm, nativesockets, hashes, sets, tables]
 import sequtils, strutils
 import comms/[halo,gather,qmp,commsQmp]
+import base/hyper
 const Backend {.strdefine.} = "CPU"
 const ipc = Backend in ["CUDA", "HIP", "OpenMP", "SYCL"]  # peers on a host map device memory
 when Backend == "CUDA": import comms/cudaipc
@@ -114,7 +115,7 @@ proc indexPtr*[V:static int,F,T](h: GpuHalo[V,F,T], i: SomeInteger): ptr T =
   result = if k<0: addr h.field.p[i] else: addr h.halo[k]
 template `[]`*(h: GpuHalo, i: SomeInteger): auto = indexPtr(h,i)[]
 template `[]`*[F,T;VV,L:static int](h: GpuHalo[VV,F,T], i: SiteV[L]): auto =
-  when F.V == L:
+  when F.V == L and not backendIsGpu:  # a whole SIMD site; a device reads lanes also with V = 1
     h[i[]]
   else:
     let s = i[] div F.V
@@ -547,6 +548,266 @@ proc free*[T](ex: GpuHaloEx[T]) =
   ex.rstr = nil
   ex.sbuf = nil
   ex.rbuf = nil
+
+# The box of a rank: the sites its kernels compute on and their neighbors
+# within one step in every direction, corners included, in the kernel
+# indices of one of two forms.
+#   lanes (L = 1: devices, the CPU with -d:gpuSimd=false or V = 1; laneBox):
+#     the local lanes, then each site of another rank in reach, once, at
+#     n + p for its position p in the receive buffer of a GpuHaloEx with
+#     blocks.
+#   SIMD sites (L = V > 1, the CPU backend; siteBox): QEX's extended outer
+#     lattice of width 1.  Computing halo sites lie outside the local range
+#     in split directions only and hold lanes of other ranks, and lanes of
+#     this rank where a split direction is vectorized; copies lie outside in
+#     an unsplit direction and hold the lattice sites of one box site with
+#     the lanes permuted.
+# An exchanged field (the links) has every halo site filled by its exchange.
+# A field that kernels compute on the box is computed on ord; then fill gives
+# the lanes that hold a site computed at another lane its value (mix: the
+# lanes of this rank, and with two vectorized split directions sites of
+# other ranks held twice; computed in place they would miss the neighbors
+# beyond the edge of the extended lattice) and the copies their sources.
+
+type
+  GpuBox*[L: static int] = object
+    ## The box in kernel indices SiteV[L]: local sites 0..<n, then halo sites
+    ## up to nb.  Plain data for kernels.
+    nd*, n*, nb*: int
+    t*: ptr UncheckedArray[int32]  # [2 nd][nb]: x+mu, then x-mu; -1 outside the box
+    ord*: ptr UncheckedArray[int32]  # what kernels compute on, in kernel order: L = 1 sub-groups of 16 lanes, L = V sites
+    nc*: int  # entries of ord
+    own*: ptr UncheckedArray[int8]  # L = V: the site holds a site of this rank
+    cpy*: ptr UncheckedArray[int32]  # L = V: [ncpy][3] (halo site, source, xor of the lanes)
+    mix*: ptr UncheckedArray[int32]  # L = V: [nmix][2] (box lane, lane that computes its site) in computing halo sites
+    ncpy*, nmix*: int
+
+proc nbrFwd*[L: static int](b: GpuBox[L]; mu: int; e: SiteV[L]): SiteV[L] =
+  ## x+mu of box site e, invalid outside the box
+  SiteV[L](int b.t[mu*b.nb + e[]])
+proc nbrBck*[L: static int](b: GpuBox[L]; mu: int; e: SiteV[L]): SiteV[L] =
+  ## x-mu of box site e, invalid outside the box
+  SiteV[L](int b.t[(b.nd + mu)*b.nb + e[]])
+template valid*(e: SiteV): bool = e[] >= 0
+template owns*[L: static int](b: GpuBox[L]; e: SiteV[L]): bool =
+  ## box site e holds a site of this rank
+  when L == 1: e[] < b.n else: b.own[e[]] != 0
+
+proc free*(b: var GpuBox) =
+  for p in [pointer b.t, b.ord, b.own, b.cpy, b.mix]:
+    if p != nil: gpuFree(p)
+  b = default(typeof b)
+
+proc checkReach(lo: Layout) =
+  ## A box holds each site once: with a local extent 1 in a direction split
+  ## over 2 ranks, x-1 and x+1 would be one site of the other rank.
+  for d in 0..<lo.nDim:
+    if lo.rankGeom[d] == 2 and lo.localGeom[d] == 1:
+      raise newException(ValueError, "box: local extent 1 in a direction split over 2 ranks")
+
+proc laneBox*[V: static int](lo: Layout[V]): tuple[b: GpuBox[1]; gm: GatherMap; rev: seq[SendList]] =
+  ## The box of lanes of lo.  Exchanges of fields of lo with blocks on gm
+  ## receive its halo; rev sends each halo lane back to its owner.  ord: the
+  ## sub-groups of 16 box lanes, the local ones by tiles of 4 outer sites in
+  ## each dimension but the last, whole in it, lexicographic in a tile, then
+  ## those of the halo: the kernels read the links at the neighbors of a site
+  ## again while they are in the L2 cache, also those of the other parity,
+  ## which qlayout keeps in the other half.  Collective.
+  tic("laneBox")
+  checkReach(lo)
+  let nd = lo.nDim
+  let n = lo.nSites
+  var b0, be = newSeq[int](nd)  # box origin and extent in local coordinates
+  var nbox = 1
+  for d in 0..<nd:
+    let sp = lo.rankGeom[d] > 1
+    b0[d] = if sp: -1 else: 0
+    be[d] = lo.localGeom[d] + (if sp: 2 else: 0)
+    nbox *= be[d]
+  var bi = newSeq[int32](nbox)  # box index of each box site, lexicographic in be
+  var rl: seq[RecvList]
+  var x, y = newSeq[int](nd)
+  var nr = 0
+  for k in 0..<nbox:
+    var t = k
+    var loc = true
+    for d in 0..<nd:
+      x[d] = b0[d] + t mod be[d]
+      t = t div be[d]
+      loc = loc and x[d] >= 0 and x[d] < lo.localGeom[d]
+      y[d] = (lo.coordmin[d] + x[d] + lo.physGeom[d]) mod lo.physGeom[d]
+    let ri = lo.rankIndex(y)
+    if loc:
+      bi[k] = int32 ri.index
+    else:
+      rl.add RecvList(didx: int32 nr, srank: int32 ri.rank, sidx: int32 ri.index)
+      bi[k] = int32(-1 - nr)
+      inc nr
+  let gm = lo.comm.makeGatherMap(rl)
+  let rp = recvPos(gm, V)
+  var pos = newSeq[int32](nr)
+  for k, d in gm.rdest: pos[d] = rp[k]
+  for k in 0..<nbox:
+    if bi[k] < 0: bi[k] = int32(n) + pos[-1 - bi[k]]
+  var rev: seq[SendList]
+  for r in rl: rev.add SendList(sidx: int32(n) + pos[r.didx], drank: r.srank, didx: r.sidx)
+  let nb = n + int blockStarts(gm.rmsginfo, V)[^1]
+  var nbr = newSeq[int32](2*nd*nb)
+  for k in 0..<nbr.len: nbr[k] = -1
+  for k in 0..<nbox:
+    var t = k
+    for d in 0..<nd:
+      x[d] = t mod be[d]
+      t = t div be[d]
+    for mu in 0..<nd:
+      for fb in 0..1:
+        for d in 0..<nd: y[d] = x[d]
+        y[mu] += 1 - 2*fb
+        if lo.rankGeom[mu] == 1: y[mu] = (y[mu] + be[mu]) mod be[mu]
+        if y[mu] >= 0 and y[mu] < be[mu]:
+          var l = 0
+          for d in countdown(nd-1, 0): l = l*be[d] + y[d]
+          nbr[(fb*nd + mu)*nb + bi[k]] = bi[l]
+  toc("table")
+  let og = lo.outerGeom
+  var ks = newSeq[(int, int, int)]((nb + 15) div 16)
+  for g in 0..<ks.len:
+    var t, w = 0
+    if 16*g < n:
+      for d in countdown(nd-1, 0):
+        let e = if d == nd-1: og[d] else: min(4, og[d])
+        let c = (lo.coords[d][16*g] - lo.coordmin[d]) mod og[d]
+        t = t*((og[d] + e - 1) div e) + c div e
+        w = w*e + c mod e
+    else:
+      t = int.high
+    ks[g] = (t, w, g)
+  ks.sort
+  var od = newSeq[int32](ks.len)
+  for k, s in ks: od[k] = int32 s[2]
+  toc("order")
+  (GpuBox[1](nd: nd, n: n, nb: nb, t: nbr.toDevice, ord: od.toDevice, nc: od.len), gm, rev)
+
+proc siteBox*[V: static int](hl: HaloLayout[Layout[V]]): tuple[b: GpuBox[V]; hm: HaloMap[Layout[V]]; rev: seq[SendList]] =
+  ## The box of SIMD sites on hl, the extended outer lattice of width 1 both
+  ## ways in every direction, for the CPU backend with V > 1.  Halo.update
+  ## with hm fills every halo site of an exchanged field; rev sends the
+  ## lanes that compute sites of other ranks back to their owners, each site
+  ## once.  ord: the local sites, then the computing halo sites.  Collective.
+  tic("siteBox")
+  let lo = hl.lo
+  checkReach(lo)
+  let nd = lo.nDim
+  let rank = lo.myrank
+  var x, w = newSeq[int32](nd)
+  var vo = newSeq[seq[int32]](V)  # lane k of extended site x holds the lattice site x + vo[k]
+  let i0 = hl.index[hl.offset.lexIndex(hl.outerExt)]
+  for k in 0..<V:
+    lo.coord(x, V*i0 + k)
+    vo[k] = x - hl.offset
+  proc rankIdx(x: seq[int32]; k: int): tuple[rank, index: int] =
+    var y = x + vo[k]
+    for d in 0..<nd: y[d] = int32((int(y[d]) + lo.physGeom[d]) mod lo.physGeom[d])
+    lo.rankIndex(y)
+  var od = newSeq[int32](hl.nOut)
+  var own = newSeq[int8](hl.nExt)
+  for i in 0..<hl.nOut:
+    od[i] = int32 i
+    own[i] = 1
+  var cpy, mix: seq[int32]
+  var rev: seq[SendList]
+  var at = initTable[tuple[rank, index: int], int32]()  # lane of a computing halo site that computes a site of another rank
+  var dup: seq[(int32, tuple[rank, index: int])]
+  for i in hl.nOut..<hl.nExt:
+    x.lexCoord(hl.lex[i], hl.outerExt)
+    var moved = false
+    for d in 0..<nd:  # w: x wrapped into the local range in the unsplit directions
+      w[d] = x[d]
+      if lo.rankGeom[d] == 1:
+        let og = int32 lo.outerGeom[d]
+        w[d] = (x[d] - hl.offset[d] + og) mod og + hl.offset[d]
+        moved = moved or w[d] != x[d]
+    if not moved:
+      od.add int32 i
+      for k in 0..<V:
+        let ri = rankIdx(x, k)
+        # The lane computes its site if the site lies outside the local range
+        # in every direction in which x does.  Else some of its neighbors lie
+        # beyond the edge of the extended lattice, and it takes the value of
+        # the lane that computes the site (mix): a local lane for a site of
+        # this rank; with two vectorized split directions a site of another
+        # rank lies in two computing halo sites.
+        var inner = false
+        for d in 0..<nd:
+          if x[d] < hl.offset[d] or x[d] >= hl.offset[d] + lo.outerGeom[d]:
+            let p = (int(x[d] + vo[k][d]) - lo.coordmin[d] + 2*lo.physGeom[d]) mod lo.physGeom[d]
+            inner = inner or p < lo.localGeom[d]
+        if ri.rank == rank:
+          mix.add [int32(V*i + k), int32 ri.index]
+          own[i] = 1
+        elif inner:
+          dup.add (int32(V*i + k), ri)
+        else:
+          at[ri] = int32(V*i + k)
+          rev.add SendList(sidx: int32(V*i + k), drank: int32 ri.rank, didx: int32 ri.index)
+    else:
+      let s = hl.index[w.lexIndex(hl.outerExt)]
+      let a = rankIdx(x, 0)
+      var p = 0  # lane 0 of i is lane p of s, lane k is lane k xor p
+      for k in 0..<V:
+        if rankIdx(w, k) == a: p = k
+      cpy.add [int32 i, s, int32 p]
+  for (e, ri) in dup: mix.add [e, at[ri]]
+  for c in 0..<cpy.len div 3: own[cpy[3*c]] = own[cpy[3*c+1]]
+  toc("classes")
+  var t = newSeq[int32](2*nd*hl.nExt)
+  for mu in 0..<nd:
+    for i in 0..<hl.nExt:
+      t[mu*hl.nExt + i] = hl.neighborFwd[mu][i]
+      t[(nd + mu)*hl.nExt + i] = hl.neighborBck[mu][i]
+  var offs: seq[seq[int32]]  # every step within reach: each component -1, 0 or 1
+  var nk = 1
+  for d in 0..<nd: nk *= 3
+  for k in 0..<nk:
+    var o = newSeq[int32](nd)
+    var r = k
+    for d in 0..<nd:
+      o[d] = int32(r mod 3 - 1)
+      r = r div 3
+    if o != newSeq[int32](nd): offs.add o
+  let hm = hl.makeHaloMap(lo.comm, offs)
+  toc("halo map")
+  (GpuBox[V](nd: nd, n: hl.nOut, nb: hl.nExt, t: t.toDevice, ord: od.toDevice, nc: od.len,
+             own: own.toDevice, cpy: cpy.toDevice, mix: mix.toDevice, ncpy: cpy.len div 3, nmix: mix.len div 2),
+   hm, rev)
+
+proc fill*[L, V: static int; T](b: GpuBox[L]; x: GpuFields[V,T]; nf: int) =
+  ## After a kernel computed the nf fields of x on ord: with SIMD sites, the
+  ## lanes of mix get their values, then the copies their sources, in a
+  ## threads block of its own.  Nothing for lanes.
+  when L > 1 and not backendIsGpu:
+    type R = numberType(T)
+    let nr = sizeof(T) div (V*sizeof(R))  # reals of a lane
+    let f = cast[ptr UncheckedArray[R]](x.f.d.p)
+    let s = cast[ptr UncheckedArray[T]](x.f.d.p)
+    let st = x.st
+    let mx = b.mix
+    let nm = b.nmix
+    let cp = b.cpy
+    let nc = b.ncpy
+    threads:
+      tfor j, 0..<nm*nf:  # lane by lane: threads may share a site
+        let q = j div nm
+        let d = int mx[2*(j - q*nm)]
+        let l = int mx[2*(j - q*nm) + 1]
+        let od = (q*st + d div V)*nr*V + d mod V
+        let ol = (q*st + l div V)*nr*V + l mod V
+        for c in 0..<nr: f[od + c*V] = f[ol + c*V]
+      threadBarrier()
+      tfor j, 0..<nc*nf:
+        let q = j div nc
+        let k = j - q*nc
+        setLanes(s[q*st + cp[3*k]], s[q*st + cp[3*k+1]], cp[3*k+2])
 
 proc testPlaq(g:auto) =
   tic "testPlaq"
