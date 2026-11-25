@@ -511,14 +511,11 @@ proc inlineProcsY(call: NimNode, procImpl: NimNode): NimNode =
     # echo "parameter: ",i," : ",p.treerepr
     # echo "sym: ",sym.lineinfo," :: ",sym.lisprepr
     # echo "typ: ",typ.lineinfo," :: ",typ.lisprepr
-    if typ.kind == nnkStaticTy or (typ.kind == nnkBracketExpr and typ[0] == bindsym"static"):
-      # echo typ.lisprepr
-      # echo p.lisprepr
-      if p.kind notin nnkLiterals:
-        echo "ERROR: inlineProcsY: param type: ",typ.lisprepr
-        echo "    received a non-literal node: ",p.lisprepr
-        quit 1
-      # We do nothing, assuming the compiler has finished constant unfolding.
+    if typ.kind == nnkStaticTy or (typ.kind in {nnkBracketExpr, nnkCommand} and typ[0].eqIdent"static"):
+      # static[T] and static T: the instantiated body holds the value in
+      # place of the parameter, and its argument (true, a literal of type
+      # static[T]) would not bind to a const.
+      discard
     elif (p.kind in {nnkFloatLit..nnkFloat64Lit} or p.kind == nnkHiddenStdConv and p[^1].kind in nnkLiterals and
           p.getType.typeKind in {ntyFloat, ntyFloat32, ntyFloat64}):
       # a let, which has an address: QEX's operators take the address of their
