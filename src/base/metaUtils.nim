@@ -1,5 +1,6 @@
 import macros
 import strUtils
+import tables
 
 proc hasPragma(x: NimNode; names: openArray[string]): bool =
   ## whether the routine x has one of the pragmas; Nim 2.2 lists the pragma
@@ -59,17 +60,6 @@ proc replaceAlt(n,x,y:NimNode, k:NimNodeKind):NimNode =
     result = n.copyNimNode
     for c in n:
       result.add c.replaceAlt(x,y,k)
-
-proc replaceExcl(n,x,y:NimNode, k:NimNodeKind):NimNode =
-  # Same as replace but the optional parent node kind k excludes the replacement.
-  if n.kind == k and n.len==1 and n[0] == x:
-    result = n.copyNimTree
-  elif n == x:
-    result = y.copyNimTree
-  else:
-    result = n.copyNimNode
-    for c in n:
-      result.add c.replaceExcl(x,y,k)
 
 proc replaceNonDeclSym(b,s,r: NimNode, extra:NimNodeKind = nnkEmpty): NimNode =
   # Replace a symbol `s` that's not declared in the body `b` with `r`.
@@ -203,9 +193,6 @@ proc rebuild*(n:NimNode):NimNode =
   # echo result.treerepr
   # echo "### leave rebuild"
 
-proc append(x,y:NimNode) =
-  for c in y: x.add c
-
 #[
 proc inlineLets(n:NimNode):NimNode =
   proc get(n:NimNode):NimNode =
@@ -252,34 +239,36 @@ proc regenSym(n:NimNode):NimNode =
   # We need to regenerate symbols for multiple inlined procs,
   # because cpp backend put variables on top level, although
   # the c backend works without this.
-  proc get(n:NimNode,k:NimNodeKind):NimNode =
-    #result = newPar()
-    result = newNimNode(nnkTupleConstr)
-    if n.kind == k:
+  var m: Table[string, seq[(NimNode, NimNode)]]  # name -> (declared symbol, new symbol)
+  proc get(n:NimNode) =
+    if n.kind in {nnkLetSection, nnkVarSection}:
+      let k = if n.kind == nnkLetSection: nskLet else: nskVar
       for d in n:
         if d.kind != nnkIdentDefs or d.len<3:
           echo "Internal ERROR: regenSym: get: can't handle:"
           echo n.treerepr
           quit 1
         for i in 0..<d.len-2:   # Last 2 is type and value.
-          #echo "d[i]: ", d[i].treerepr
-          if d[i].kind == nnkSym: result.add d[i]
-          elif d[i].kind == nnkPragmaExpr: result.add d[i][0]
-        for c in d[^1]: result.append c.get k
+          let x = if d[i].kind == nnkPragmaExpr: d[i][0] else: d[i]
+          if x.kind == nnkSym:
+            var has = false
+            for it in m.getOrDefault(x.strVal): has = has or it[0] == x
+            if not has: m.mgetOrPut(x.strVal, @[]).add (x, genSym(k, x.strVal))
+        get d[^1]
     else:
-      for c in n: result.append c.get k
-  result = n.copyNimTree
-  # We ignore anything inside a typeOfExpr, because we need the
-  # type information in there, but our new symbols wouldn't have
-  # any type info.
-  for x in result.get nnkLetSection:
-    #echo "Regen Let: ",x.repr
-    let y = genSym(nskLet, x.strVal)
-    result = result.replaceExcl(x,y,nnkTypeOfExpr)
-  for x in result.get nnkVarSection:
-    #echo "Regen Var: ",x.repr
-    let y = genSym(nskVar, x.strVal)
-    result = result.replaceExcl(x,y,nnkTypeOfExpr)
+      for c in n: get c
+  # One pass over the tree.  typeof(x) keeps x: the typed symbol carries the
+  # type, which the new one gets only when its declaration is typed.
+  proc walk(n:NimNode):NimNode =
+    if n.kind == nnkSym:
+      for it in m.getOrDefault(n.strVal):
+        if it[0] == n: return it[1].copyNimTree
+    elif n.kind == nnkTypeOfExpr and n.len == 1 and n[0].kind == nnkSym:
+      return n.copyNimTree
+    result = n.copyNimNode
+    for c in n: result.add walk c
+  get n
+  result = walk n
 macro regenSym*(n: typed): untyped = regenSym(n)
 
 proc matchGeneric(n,ty,g:NimNode):NimNode =
