@@ -231,13 +231,14 @@ template siteRed*[N: static int](x: GpuField|GpuSubField; e: untyped; ops: array
   ## ops[c].  Sums in an order fixed by the thread count (GpuSum), one lane
   ## per device thread.  A maximum needs sites of x on every rank: a rank
   ## without them stops the program.  Body may also write site e of fields,
-  ## as the statements of a kernel do.
+  ## as the statements of a kernel do.  The kernel is queued and the read of
+  ## the sums waits for it, so body names views and plain data, no Field.
   block:
     let gpuX = x
     let gpuL = lanes(gpuX)
     let gpuS = viewRed[N](gpuL, ops)
     let gpuM = gpuS.mx
-    onGpu(gpuL):
+    onGpuQueue(gpuL):
       var a: array[N, float]
       var has = false
       for e in items(gpuX):
