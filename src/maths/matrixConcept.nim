@@ -605,9 +605,8 @@ proc msub*(r:var Vec1; x:auto; y:Vec2; z:Vec3) {.inline.} = msubVSVV(r,x,y,z)
 #proc trace*(r:var Sca1; x:Mat2) {.inline.} =
 proc trace*(r: var auto; x: Mat2) {.alwaysInline.} =
   mixin nrows, ncols, trace, iadd
-  let n = min(x.nrows, x.ncols)
   assign(r, 0)
-  for i in 0..<n:
+  forO i, 0, min(x.nrows, x.ncols)-1:  # unrolled with STATIC_UNROLL
     let t = trace(x[i,i])
     iadd(r, t)
 proc trace*(x: Mat1): auto {.alwaysInline,noInit.} =
@@ -634,13 +633,13 @@ template inorm2*(r: var auto; x: Vec2) =
 
 proc inorm2*(r:var auto; x:Mat2) {.inline.} =
   mixin nrows, ncols, inorm2
-  for i in 0..<x.nrows:
-    for j in 0..<x.ncols:
+  forO i, 0, x.nrows-1:
+    forO j, 0, x.ncols-1:
       inorm2(r, x[i,j])
 proc norm2*(r:var auto; x:Vec2) {.inline.} =
   mixin norm2, iadd
   assign(r, 0)
-  for i in 0..<x.len:
+  forO i, 0, x.len-1:
     var t{.noInit.}:evalType(r)
     norm2(t, x[i])
     iadd(r, t)
@@ -654,8 +653,8 @@ proc norm2*(r:var auto; x:Vec2) {.inline.} =
 proc norm2*(r:var auto; x:Mat2) {.inline.} =
   mixin nrows, ncols, norm2, iadd
   assign(r, 0)
-  for i in 0..<x.nrows:
-    for j in 0..<x.ncols:
+  forO i, 0, x.nrows-1:
+    forO j, 0, x.ncols-1:
       var t{.noInit.}:evalType(r)
       norm2(t, x[i,j])
       iadd(r, t)
