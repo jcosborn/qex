@@ -837,49 +837,55 @@ proc boxOwners(lo: auto): int =
   gpuFree(c)
   b.free
 
+proc laneGeom(nd: int): seq[int] =
+  ## VLEN lanes, 2 per direction from the last direction down
+  result = newSeq[int](nd)
+  for d in 0..<nd: result[d] = 1
+  var k = static(VLEN)
+  var d = nd - 1
+  while k > 1:
+    result[d] = 2
+    k = k div 2
+    dec d
+
 proc boxLayouts(nd: int): seq[Layout[VLEN]] =
-  ## The layouts of the box tests on this rank count.  16 lanes: 4
-  ## dimensions with every direction vectorized, 5 with the first not; 8
-  ## lanes: 4 dimensions with t not vectorized.  Where a direction that is
-  ## not vectorized has an odd local extent and is split, half the ranks
-  ## have an origin of odd parity.
-  let ig = when VLEN == 16: (if nd == 4: @[2,2,2,2] else: @[1,2,2,2,2])
-           elif VLEN == 8: @[2,2,2,1]
-           else: @[]
-  template add(ll, rg: seq[int]) =
-    if ll.len == nd:
-      var lat = ll
-      for d in 0..<nd: lat[d] *= rg[d]
-      result.add newLayout(lat, VLEN, rg, ig)
-  when VLEN == 16:
-    if nRanks == 1:
-      add(@[4,4,4,4], @[1,1,1,1])
-      add(@[1,4,4,4,4], @[1,1,1,1,1])
-      add(@[3,4,4,4,4], @[1,1,1,1,1])
-    elif nRanks == 2:
-      add(@[4,4,4,4], @[2,1,1,1])
-      add(@[4,4,4,4], @[1,1,1,2])
-      add(@[3,4,4,4,4], @[2,1,1,1,1])
-      add(@[2,4,4,4,4], @[1,2,1,1,1])
-    elif nRanks == 3:
-      add(@[4,4,4,4], @[1,1,1,3])
-      add(@[1,4,4,4,4], @[3,1,1,1,1])
-    elif nRanks == 4:
-      add(@[4,4,4,4], @[2,2,1,1])
-      add(@[4,4,4,4], @[1,1,1,4])
-      add(@[3,4,4,4,4], @[2,1,1,2,1])
-      add(@[1,4,4,4,4], @[4,1,1,1,1])
-  elif VLEN == 8:
-    if nRanks == 1:
-      add(@[4,4,4,3], @[1,1,1,1])
-    elif nRanks == 2:
-      add(@[4,4,4,3], @[1,1,1,2])
-      add(@[4,4,4,2], @[1,1,1,2])
-    elif nRanks == 4:
-      add(@[4,4,4,3], @[1,1,2,2])
-      add(@[4,4,4,3], @[1,1,1,4])
-  if result.len == 0 and nd == 4:
-    result.add newLayout(latticeFromLocalLattice(@[4,4,4,8], nRanks), VLEN)
+  ## The layouts of the box tests on this rank count: VLEN lanes (laneGeom),
+  ## local extent 4 in every direction but the first.  Where the first is
+  ## not vectorized it also takes local extents 1 and 3 and is split: an odd
+  ## local extent in a split direction gives half the ranks an origin of odd
+  ## parity.
+  let ig = laneGeom(nd)
+  let u = ig[0] == 1
+  proc rgeom(a: openArray[(int, int)]): seq[int] =
+    result = newSeq[int](nd)
+    for d in 0..<nd: result[d] = 1
+    for (d, n) in a: result[(d + nd) mod nd] = n
+  template add(l0: int; rg: seq[int]) =
+    var lat = newSeq[int](nd)
+    for d in 0..<nd: lat[d] = (if d == 0: l0 else: 4)*rg[d]
+    result.add newLayout(lat, VLEN, rg, ig)
+  if nRanks == 1:
+    add(4, rgeom([]))
+    if u:
+      add(1, rgeom([]))
+      add(3, rgeom([]))
+  elif nRanks == 2:
+    add(4, rgeom([(0, 2)]))
+    add(4, rgeom([(-1, 2)]))
+    if u: add(3, rgeom([(0, 2)]))
+  elif nRanks == 3:
+    add(4, rgeom([(-1, 3)]))
+    if u: add(1, rgeom([(0, 3)]))
+  elif nRanks == 4:
+    add(4, rgeom([(0, 2), (1, 2)]))
+    add(4, rgeom([(-1, 4)]))
+    if u:
+      add(3, rgeom([(0, 2), (-1, 2)]))
+      add(1, rgeom([(0, 4)]))
+  else:
+    var ll = newSeq[int](nd)
+    for d in 0..<nd: ll[d] = 4
+    result.add newLayout(latticeFromLocalLattice(ll, nRanks), VLEN)
 
 suite "the box of a rank (comms/halogpu)":
   test "the box of a rank":
@@ -894,7 +900,7 @@ suite "the box of a rank (comms/halogpu)":
     if nRanks in [2, 4]:  # local extent 1 in direction 0, split over 2 ranks
       var rg = @[2, 1, 1, 1, 1]
       if nRanks == 4: rg[4] = 2
-      let lo = newLayout(@[2, 4, 4, 4, 4*rg[4]], VLEN, rg, @[1, 2, 2, 2, 2])
+      let lo = newLayout(@[2, 4, 4, 4, 4*rg[4]], VLEN, rg, laneGeom(5))
       expect ValueError:
         discard laneBox(lo)
       when backendIsCpu:
