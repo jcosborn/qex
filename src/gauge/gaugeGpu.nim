@@ -14,6 +14,9 @@ import qex
 import gauge
 import comms/[gather, halo, halogpu]
 import backend/accel
+# Nim looks up names of the kernels of these generic procs in the program:
+# the toGpu of a captured GpuSum, the views of the box and their indices.
+export accel, halogpu
 import backend/cgfield except n, p  # n and p are kernel locals here (link)
 import physics/qcdTypes
 import base/metaUtils
@@ -336,39 +339,18 @@ proc actionA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs): float =
   ## rect and pgm
   requireAdjoint(c, "actionA")
   g.update
-  let n = g.n
-  let u = g.u
-  let nb = g.nb
-  let ro = g.ex[0].rofs
-  let rs = g.ex[0].rstr
-  let h0 = g.ex[0].rbuf
-  let h1 = g.ex[1].rbuf
-  let h2 = g.ex[2].rbuf
-  let h3 = g.ex[3].rbuf
-  var pl = gpuSum(k, n, 2):
-    var a, b = 0.0
-    forStatic mu, 1, 3:
-      forStatic nu, 0, mu-1:
-        var x {.noInit.}, y {.noInit.}, t {.noInit.}, p {.noInit.}: array[18, float]
-        mload(x, u, 18*mu*n + lo18(V, k), V)
-        link(y, nu, int nb[nbF(mu)*n + k])
-        mmul(t, x, y)
-        link(y, mu, int nb[nbF(nu)*n + k])
-        mmulNA(p, t, y)
-        mload(y, u, 18*nu*n + lo18(V, k), V)
-        # tr P = tr(p y^+) = sum_ab p_ab conj(y_ab)
-        var tr, ti = 0.0
-        forStatic e, 0, 8:
-          tr += p[2*e]*y[2*e] + p[2*e+1]*y[2*e+1]
-          ti += p[2*e+1]*y[2*e] - p[2*e]*y[2*e+1]
-        a += tr
-        b += tr*tr + ti*ti
-    [a, b]
-  pl[0] /= 3.0
-  pl[1] /= 9.0
-  getDefaultComm().allReduce(addr pl[0], 2)
+  let b = g.box
+  let h = g.halos
+  let pl = siteRed(h.f, e, [roSum, roSum]):  # sum_P Re tr P, sum_P |tr P|^2
+    var a, q = 0.0
+    for mu in 1..3:
+      for nu in 0..<mu:
+        let t = plaqTr(h, b, e, mu, nu)
+        a += simdSum(t.re)
+        q += simdSum(t.norm2)
+    [a, q]
   let a0 = 6.0*float(g.lo.physVol)
-  c.plaq*(a0 - pl[0]) + c.adjplaq*(a0 - pl[1])
+  c.plaq*(a0 - pl[0]/3.0) + c.adjplaq*(a0 - pl[1]/9.0)
 
 proc plaq*[V: static int](g: var GpuGauge[V]): float =
   ## average Re tr P/3
@@ -379,32 +361,16 @@ proc plaqs*[V: static int](g: var GpuGauge[V]): array[2, float] =
   ## average Re tr P/3 over the planes (mu, nu) with mu < 3 and with mu = 3,
   ## nu < mu, as the ss and st of MEASplaq in staghmc_sh
   g.update
-  let n = g.n
-  let u = g.u
-  let nb = g.nb
-  let ro = g.ex[0].rofs
-  let rs = g.ex[0].rstr
-  let h0 = g.ex[0].rbuf
-  let h1 = g.ex[1].rbuf
-  let h2 = g.ex[2].rbuf
-  let h3 = g.ex[3].rbuf
-  var pl = gpuSum(k, n, 2):
-    var a, b = 0.0
-    forStatic mu, 1, 3:
-      forStatic nu, 0, mu-1:
-        var x {.noInit.}, y {.noInit.}, t {.noInit.}, p {.noInit.}: array[18, float]
-        mload(x, u, 18*mu*n + lo18(V, k), V)
-        link(y, nu, int nb[nbF(mu)*n + k])
-        mmul(t, x, y)
-        link(y, mu, int nb[nbF(nu)*n + k])
-        mmulNA(p, t, y)
-        mload(y, u, 18*nu*n + lo18(V, k), V)
-        var tr = 0.0
-        forStatic e, 0, 8: tr += p[2*e]*y[2*e] + p[2*e+1]*y[2*e+1]
-        when mu < 3: a += tr
-        else: b += tr
-    [a, b]
-  getDefaultComm().allReduce(addr pl[0], 2)
+  let b = g.box
+  let h = g.halos
+  let pl = siteRed(h.f, e, [roSum, roSum]):
+    var a, q = 0.0
+    for mu in 1..3:
+      for nu in 0..<mu:
+        let t = simdSum(plaqTr(h, b, e, mu, nu).re)
+        if mu < 3: a += t
+        else: q += t
+    [a, q]
   let d = 9.0*float(g.lo.physVol)
   [pl[0]/d, pl[1]/d]
 
