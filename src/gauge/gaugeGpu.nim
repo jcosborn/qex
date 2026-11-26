@@ -34,7 +34,7 @@ type
     rev*: seq[SendList]  # the box lanes that compute sites of other ranks, to their owners
     hx*: array[4, GpuHaloEx[float]]  # lanes: the halo of the box of each direction, with blocks
     hq*: array[4, Halo[Layout[V], RawField[V,DColorMatrixV], DColorMatrixV]]  # SIMD sites: QEX's halo of each direction
-    hm*: HaloMap[Layout[V]]  # SIMD sites: the map of hq
+    hm*: HaloMap[Layout[V]]  # SIMD sites: the map of hq, of the computing halo sites (fill gives the copies)
 
 template lo18*(V, k: untyped): untyped =
   ## real 0 of site k in a link field, real e is e*V further
@@ -123,6 +123,17 @@ proc copy*[V: static int](g: GpuGauge[V]; d, s: ptr UncheckedArray[float]) =
   onGpu(4*g.n):
     df := sf
 
+proc halos*[V: static int](g: GpuGauge[V]): GpuHalos[V, gpuType(DColorMatrixV)] =
+  ## g.u with the halo of the box, for kernels on g.box; current after update
+  type T = gpuType(DColorMatrixV)
+  result.f = gpuFieldView(g.lo, DColorMatrixV, g.u)
+  when siteLanes(V) == 1:
+    for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](g.hx[mu].rbuf)
+    result.nh = (g.box.nb - g.box.n) div V
+  else:
+    for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](addr g.hq[mu].halo[0])
+    result.nh = g.box.nb - g.box.n
+
 proc update*[V: static int](g: var GpuGauge[V]) =
   ## Exchanges the halo of the box of g.u.  The barrier keeps a peer from
   ## rewriting a halo while a kernel of this rank still reads the previous
@@ -136,19 +147,9 @@ proc update*[V: static int](g: var GpuGauge[V]) =
     for mu in 0..3: g.hx[mu].wait
   else:
     for mu in 0..3: g.hq[mu].update(g.hm, getDefaultComm())
+    g.box.fill(g.halos)
   g.fresh = true
   toc("done")
-
-proc halos*[V: static int](g: GpuGauge[V]): GpuHalos[V, gpuType(DColorMatrixV)] =
-  ## g.u with the halo of the box, for kernels on g.box; current after update
-  type T = gpuType(DColorMatrixV)
-  result.f = gpuFieldView(g.lo, DColorMatrixV, g.u)
-  when siteLanes(V) == 1:
-    for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](g.hx[mu].rbuf)
-    result.nh = (g.box.nb - g.box.n) div V
-  else:
-    for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](addr g.hq[mu].halo[0])
-    result.nh = g.box.nb - g.box.n
 
 template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: untyped) =
   ## body for the link of each direction mu and local site e of g.box

@@ -562,7 +562,9 @@ proc free*[T](ex: GpuHaloEx[T]) =
 #     this rank where a split direction is vectorized; copies lie outside in
 #     an unsplit direction and hold the lattice sites of one box site with
 #     the lanes permuted.
-# An exchanged field (the links) has every halo site filled by its exchange.
+# An exchanged field (the links) has every halo site filled by its exchange;
+# with SIMD sites the exchange fills the computing halo sites, then fill the
+# copies.
 # A field that kernels compute on the box is computed on ord; then fill gives
 # the lanes that hold a site computed at another lane its value (mix: the
 # lanes of this rank, and with two vectorized split directions sites of
@@ -691,9 +693,10 @@ proc laneBox*[V: static int](lo: Layout[V]): tuple[b: GpuBox[1]; gm: GatherMap; 
 proc siteBox*[V: static int](hl: HaloLayout[Layout[V]]): tuple[b: GpuBox[V]; hm: HaloMap[Layout[V]]; rev: seq[SendList]] =
   ## The box of SIMD sites on hl, the extended outer lattice of width 1 both
   ## ways in every direction, for the CPU backend with V > 1.  Halo.update
-  ## with hm fills every halo site of an exchanged field; rev sends the
-  ## lanes that compute sites of other ranks back to their owners, each site
-  ## once.  ord: the local sites, then the computing halo sites.  Collective.
+  ## with hm fills the computing halo sites of an exchanged field, then fill
+  ## the copies; rev sends the lanes that compute sites of other ranks back
+  ## to their owners, each site once.  ord: the local sites, then the
+  ## computing halo sites.  Collective.
   tic("siteBox")
   let lo = hl.lo
   checkReach(lo)
@@ -769,16 +772,21 @@ proc siteBox*[V: static int](hl: HaloLayout[Layout[V]]): tuple[b: GpuBox[V]; hm:
     for i in 0..<hl.nExt:
       t[mu*hl.nExt + i] = hl.neighborFwd[mu][i]
       t[(nd + mu)*hl.nExt + i] = hl.neighborBck[mu][i]
-  var offs: seq[seq[int32]]  # every step within reach: each component -1, 0 or 1
+  # The steps within reach in the split directions, each component -1, 0 or
+  # 1: they reach the computing halo sites.  The copies take their lanes
+  # from box sites (fill), not through the messages again.
+  var offs: seq[seq[int32]]
   var nk = 1
   for d in 0..<nd: nk *= 3
   for k in 0..<nk:
     var o = newSeq[int32](nd)
     var r = k
+    var sp = true
     for d in 0..<nd:
       o[d] = int32(r mod 3 - 1)
       r = r div 3
-    if o != newSeq[int32](nd): offs.add o
+      sp = sp and (o[d] == 0 or lo.rankGeom[d] > 1)
+    if sp and o != newSeq[int32](nd): offs.add o
   let hm = hl.makeHaloMap(lo.comm, offs)
   toc("halo map")
   (GpuBox[V](nd: nd, n: hl.nOut, nb: hl.nExt, t: t.toDevice, ord: od.toDevice, nc: od.len,
@@ -845,6 +853,20 @@ template `[]`*[V: static int; T; L: static int](x: GpuHaloView[V,T]; e: SiteV[L]
     (let hvP = cast[ptr T](if e[] div V < x.n: cast[int](x.f) + (e[] div V)*sizeof(T)
                            else: cast[int](x.h) + (e[] div V - x.n)*sizeof(T));
      hvP[][asSimd(e[] mod V)])
+
+proc fill*[L, V: static int; T](b: GpuBox[L]; h: GpuHalos[V,T]) =
+  ## After Halo.update of the 4 fields of h with the map of siteBox, which
+  ## fills the computing halo sites: with SIMD sites, the copies get their
+  ## sources, in a threads block of its own.  Nothing for lanes.
+  when L > 1 and not backendIsGpu:
+    let cp = b.cpy
+    let nc = b.ncpy
+    threads:
+      tfor j, 0..<4*nc:
+        let mu = j div nc
+        let k = j - mu*nc
+        let x = h[mu]
+        setLanes(x[SiteV[L](int cp[3*k])], x[SiteV[L](int cp[3*k+1])], cp[3*k+2])
 
 template planeSite(i: untyped; np: int; od, q, k: untyped) =
   ## field q of np and box lane k of thread i: the np fields of the 16 lanes

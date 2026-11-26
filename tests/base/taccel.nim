@@ -461,9 +461,10 @@ proc boxCheck(lo: auto; sites: static bool): int =
     for q in 0..<nfl:
       hq[q] = makeHalo(hl, RawField[V,ST](p: cast[ptr UncheckedArray[ST]](addr u[18*q*n])), ST)
       hq[q].update(hm, c)
-      hh[q] = host(cast[ptr UncheckedArray[float]](addr hq[q].halo[0]), 18*V*(hl.nExt - hl.nOut))
       hv.h[q] = cast[ptr UncheckedArray[GT]](addr hq[q].halo[0])
     hv.nh = hl.nExt - hl.nOut
+    b.fill(hv)  # the copies
+    for q in 0..<nfl: hh[q] = host(cast[ptr UncheckedArray[float]](addr hq[q].halo[0]), 18*V*(hl.nExt - hl.nOut))
   else:
     var (b, gm, rev) = laneBox(lo)
     let nbo = b.nb div V
@@ -743,7 +744,7 @@ proc gaugeHalos(lo: auto): int =
                 var y = xb[a]
                 y[mu] = (y[mu] + 1 - 2*fb + lo.physGeom[mu]) mod lo.physGeom[mu]
                 if xb[L*j + l] != y: inc result
-    when L > 1:  # Halo.update fills every halo site
+    when L > 1:  # update (Halo.update, then fill) fills every halo site
       for a in 0..<nbl:
         if xb[a].len == 0: inc result
     for e in 0..<b.n:  # reach 1 with corners from the local sites
