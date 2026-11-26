@@ -149,8 +149,9 @@ jobs:
   # MI300 (gfx942) and Intel GPUs (SPIR-V, compiled at run time), with host code
   # for x86-64-v4; the two cpu jobs also run them, with SIMD vectors and lane by
   # lane (-d:gpuSimd=false, the path of the devices).  staghmcgpu_sh and
-  # eightFlavorSMGgpu, which instantiate the StagGpu solvers, take 4.2 GB each
-  # in Nim (the runners have 16 GB): they build one at a time after the others.
+  # eightFlavorSMGgpu, which instantiate the StagGpu solvers, take up to 5.6 GB
+  # each in Nim, 6.6 GB with STATIC_UNROLL=1 (the runners have 16 GB): they
+  # build one at a time after the others.
   sycl:
     if: *once
     name: gpu-SYCL-oneAPI
@@ -212,7 +213,7 @@ jobs:
     - &build-gpu
       name: build the GPU tests and programs
       working-directory: qex
-      run: make jobs:2 tests/base/taccel tests/base/tgpumem tests/base/tongpu tests/base/tgaugegpu tests/base/tstaglinks tests/base/tstagrecon tests/base/tsu3 bestream berng bernt
+      run: make jobs:2 tests/base/taccel tests/base/tgpumem tests/base/tongpu tests/base/tgaugegpu tests/base/tstaglinks tests/base/tstagrecon tests/base/tsu3 tests/base/tcgfield tests/base/trngfieldv bestream berng bernt begauge behyp
     - &build-stag
       name: build the StagGpu programs
       working-directory: qex
@@ -302,7 +303,9 @@ jobs:
     - name: configure
       working-directory: qex
       # the stub libcuda links without the driver; include/cccl has the libcu++
-      # headers, which nvcc adds by itself
+      # headers, which nvcc adds by itself.  Without the STATIC_UNROLL=1 of
+      # docs/gpu_backends.md: the HIP job compiles the loops that Nim unrolls,
+      # and here the setting would make the Nim phase of the lists 70% longer.
       run: >-
         QMPDIR=qmp QIODIR=qio ./configure
         cctype:clang ccdef:cpp cc:mpicc cpp:mpicxx env:OMPI_CC=clang-23 env:OMPI_CXX=clang++-23
@@ -372,7 +375,7 @@ jobs:
       env:
         OMP_NUM_THREADS: '2'
       run: |
-        for t in taccel tgpumem tongpu tgaugegpu tstaglinks tstagrecon; do
+        for t in taccel tgpumem tongpu tgaugegpu tstaglinks tstagrecon tcgfield trngfieldv; do
           timeout -k 10s 20m bin/$t
           timeout -k 10s 20m mpiexec -n 2 bin/$t
         done
@@ -381,6 +384,9 @@ jobs:
         for r in "" "mpiexec -n 2"; do
           timeout -k 10s 20m $r bin/staghmcgpu -check:1 -lat:4,4,4,8 -trajs:0 -seed:1
           timeout -k 10s 20m $r bin/bestagres
+          # the library against the array kernels; a FAIL of a check line ends with status 1
+          timeout -k 10s 20m $r bin/begauge -lat:8,8,8,8 -reps:2 -warm:0
+          timeout -k 10s 20m $r bin/behyp -lat:8,8,8,8 -reps:2 -warm:0
         done
         for r in "" "mpiexec -n 2"; do
           RUNJOB="timeout -k 10s 20m $r" tests/extra/tstaghmc_sh/run bin/staghmcgpu_sh
