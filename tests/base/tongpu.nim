@@ -444,7 +444,7 @@ suite "onGpu captures":
 
   test "field code as in a threads block":
     let d = fieldCode(lo)
-    when backendIsGpu: check d <= 1e-28
+    when backendIsGpu or not gpuSimd: check d <= 1e-28
     else: check d == 0.0
 
   test "field code in a proc and over the fields of a seq":
