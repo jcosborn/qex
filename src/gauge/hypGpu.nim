@@ -6,166 +6,342 @@
 ##   V2_mu,nu = P[(1-alpha2) U_mu + a_2 sum_{a != mu,nu} S_a(V1_a,b, V1_mu,b)],  b != mu,nu,a
 ##   V3_mu = P[(1-alpha3) U_mu + a_3 sum_{nu != mu} S_nu(V2_nu,mu, V2_mu,nu)]
 ##   S_nu(X, Y)(x) = X(x) Y(x+nu) X(x+mu)^+ + X(x-nu)^+ Y(x-nu) X(x-nu+mu)
-## Levels 1 and 2 run on the box sites: the local sites, then the sites of the
-## width 1 shell around them in the dimensions split across ranks, whose thin
-## links come in one exchange; level 3 runs on the local sites.  As in
-## hypsmear2, a box site computes a level only where all its staples lie in
-## the box, which covers every value the local level 3 reads.  The force runs
-## the chain rule back through the levels as force of hypsmear2 and ends with
-## one reverse exchange adding the force on the shell sites to their owners.
+## The kernels are field code on the box of the GpuGauge (comms/halogpu),
+## whose halo holds the thin links after update.  Levels 1 and 2 are
+## computed on the box sites of ord, then fill gives the box sites that copy
+## a site or hold one computed elsewhere their values; level 3 on the local
+## sites.  As in hypsmear2, a box site computes a level only where all its
+## staples lie in the box, which covers every value the local level 3
+## reads.  The force runs the chain rule back through the levels as force of
+## hypsmear2 and ends with one reverse exchange adding the force on the halo
+## sites to their owners.
 ##
-## Box site k < n is local site k of the fields, n + p the shell site at
-## receive position p of the exchanges.  Box fields are [f][nb div V][18][V]
-## like GpuGauge.u, the pairs mu != nu at f = ix(mu, nu).  A thread takes one
-## pair of one site, in sub-groups of 16 (SIMD32 is 3-12% slower), which the
-## kernels take by tiles of the local sites (ord), so that the links a
-## sub-group reads at its neighbors, of either parity, are still in the L2
-## cache when the neighbors read them.  The force computes the staple sums
-## of level 2 and the derivative of its P in one kernel, those of level 1,
-## with the staples of two directions, in two kernels, which is faster.
+## Box fields are [f][nb] in one allocation (GpuFields), the pairs mu != nu
+## at f = ix(mu, nu).  The staple sums read their operand sites whole
+## (read views, rd), and in the force every term of a staple derivative
+## stands under a condition of its own: a device then loads the operands of
+## each term, where it would keep the matrices shared by the terms in
+## registers, and that kernel took 1.3 to 1.6 times as long on PVC.
 import qex
 import gauge/[hypsmear, gaugeGpu]
 import comms/[gather, halogpu]
-import backend/accel
+import backend/[accel, cgfield]
+import physics/qcdTypes
 import base/metaUtils
-import std/[algorithm, math]
+import std/math
+export halogpu  # rd of a GpuHalos in a kernel finds the [] of its views where the program instantiates smear
 getOptimPragmas()
 
 type
   HypGpu*[V: static int] = object
-    n*, nr*, nb*: int  # local sites, shell sites, box sites n + nr rounded up to V
-    nbr*: ptr UncheckedArray[int32]  # [8][nb]: box index of x+mu, then of x-mu, -1 outside the box
-    ord*: ptr UncheckedArray[int32]  # the sub-groups of 16 box sites in the order of the kernels, local ones first
-    ex*: array[4, GpuHaloEx[float]]  # thin links of the shell sites
-    rv*: array[4, GpuHaloEx[float]]  # force on the shell sites, to their owners
-    v1x*, v1*, v2x*, v2*: ptr UncheckedArray[float]  # [12][nb div V][18][V]: levels 1 and 2, before and after P
-    v3x*: ptr UncheckedArray[float]  # [4][n div V][18][V]: level 3 before P
-    cf*, c3*: ptr UncheckedArray[float]  # [4][nb div V][18][V]: force on the thin links, derivative of P at level 3
-    c1*, c2*: ptr UncheckedArray[float]  # [12][nb div V][18][V]: derivatives of P at levels 1 and 2
+    ## The box fields are allocated for the box of the GpuGauge of the first
+    ## smear, with the reverse exchange; later calls take a GpuGauge with
+    ## that box.
+    nb*: int  # box sites of that GpuGauge, 0 before the first smear
+    v1x*, v1*, v2x*, v2*: GpuFields[V, gpuType(DColorMatrixV)]  # [12][nb]: levels 1 and 2, before and after P
+    v3x*: GpuFields[V, gpuType(DColorMatrixV)]  # [4][n]: level 3 before P
+    cf*, c3*: GpuFields[V, gpuType(DColorMatrixV)]  # [4][nb]: force on the thin links, derivative of P at level 3
+    c1*, c2*: GpuFields[V, gpuType(DColorMatrixV)]  # [12][nb]: derivatives of P at levels 1 and 2
+    rx*: GpuHaloEx[float]  # cf on the box lanes of sites of other ranks, to their owners
+    rq*: ptr UncheckedArray[int32]  # [nq][4n]: receive positions of rx for each local link mu*n + lane, -1 for none
+    nq*: int
 
   M3 = array[18, float]  # 3x3 complex matrix, U_ab at 6a+2b (re) and 6a+2b+1 (im)
 
 template ix(mu, nu: untyped): untyped = 3*mu + (if nu < mu: nu else: nu-1)
 
-template bo(V, f, nb, k: untyped): untyped =
-  ## real 0 of box site k of field f, real e is e*V further
-  18*f*nb + lo18(V, k)
+template links(lo: Layout; d: ptr UncheckedArray[float]): untyped =
+  ## an array like GpuGauge.u as 4 fields
+  GpuFields[lo.V, gpuType(DColorMatrixV)](f: gpuFieldView(lo, DColorMatrixV, d), st: lo.nSitesOuter)
 
 proc newHypGpu*[V: static int](lo: Layout[V]): HypGpu[V] =
-  tic("newHypGpu")
-  let nd = lo.nDim
-  let n = lo.nSites
-  let c = getDefaultComm()
-  var b0, be = newSeq[int](nd)  # box origin and extent in local coordinates
-  var nbox = 1
-  for d in 0..<nd:
-    let sp = lo.rankGeom[d] > 1
-    b0[d] = if sp: -1 else: 0
-    be[d] = lo.localGeom[d] + (if sp: 2 else: 0)
-    nbox *= be[d]
-  var bi = newSeq[int32](nbox)  # box index of each box site, lexicographic in be
-  var rl = newSeq[RecvList]()
-  var x, y = newSeq[int](nd)
-  var nr = 0
-  for b in 0..<nbox:
-    var t = b
-    var loc = true
-    for d in 0..<nd:
-      x[d] = b0[d] + t mod be[d]
-      t = t div be[d]
-      loc = loc and x[d] >= 0 and x[d] < lo.localGeom[d]
-      y[d] = (lo.coordmin[d] + x[d] + lo.physGeom[d]) mod lo.physGeom[d]
-    let ri = lo.rankIndex(y)
-    if loc:
-      bi[b] = int32 ri.index
-    else:
-      rl.add RecvList(didx: int32 nr, srank: int32 ri.rank, sidx: int32 ri.index)
-      bi[b] = int32(-1 - nr)
-      inc nr
-  toc("box")
-  let gm = c.makeGatherMap(rl)
-  if gm.lidx.len > 0: qexError("newHypGpu: shell sites on this rank")
-  var pos = newSeq[int32](nr)
-  for p, d in gm.rdest: pos[d] = int32 p
-  for b in 0..<nbox:
-    if bi[b] < 0: bi[b] = int32(n) + pos[-1 - bi[b]]
-  let nb = (n + nr + V - 1) div V * V
-  result.n = n
-  result.nr = nr
-  result.nb = nb
-  var nbr = newSeq[int32](2*nd*nb)
-  for k in 0..<nbr.len: nbr[k] = -1
-  for b in 0..<nbox:
-    var t = b
-    for d in 0..<nd:
-      x[d] = t mod be[d]
-      t = t div be[d]
-    for mu in 0..<nd:
-      for fb in 0..1:
-        for d in 0..<nd: y[d] = x[d]
-        y[mu] += 1 - 2*fb
-        if lo.rankGeom[mu] == 1: y[mu] = (y[mu] + be[mu]) mod be[mu]
-        if y[mu] >= 0 and y[mu] < be[mu]:
-          var l = 0
-          for d in countdown(nd-1, 0): l = l*be[d] + y[d]
-          nbr[(fb*nd + mu)*nb + bi[b]] = bi[l]
-  result.nbr = nbr.toDevice
-  # the local sub-groups by tiles of 4 outer sites in each dimension but the
-  # last, whole in it, lexicographic in a tile, then the shell ones: the
-  # kernels read the links at the neighbors of a site again while they are
-  # in the L2 cache, also those of the other parity, which qlayout keeps in
-  # the other half
-  let og = lo.outerGeom
-  var ks = newSeq[(int, int, int)]((n + nr + 15) div 16)
-  for g in 0..<ks.len:
-    var t, w = 0
-    if 16*g < n:
-      for d in countdown(nd-1, 0):
-        let e = if d == nd-1: og[d] else: min(4, og[d])
-        let x = (lo.coords[d][16*g] - lo.coordmin[d]) mod og[d]
-        t = t*((og[d] + e - 1) div e) + x div e
-        w = w*e + x mod e
-    else:
-      t = int.high
-    ks[g] = (t, w, g)
-  ks.sort
-  var ord = newSeq[int32](ks.len)
-  for b, s in ks: ord[b] = int32 s[2]
-  result.ord = ord.toDevice
-  toc("neighbors")
-  for mu in 0..<nd: result.ex[mu] = newGpuHaloEx[float](gm, 18, n, V, c)
-  var gr = gm.reverse  # sends the shell sites, n + p at position p, back
-  for p in 0..<nr: gr.sidx[p] = int32(n + p)
-  for mu in 0..<nd: result.rv[mu] = newGpuHaloEx[float](gr, 18, nb, V, c)
-  toc("exchanges")
-  proc zeros(m: int): ptr UncheckedArray[float] =
-    result = cast[ptr UncheckedArray[float]](gpuMalloc(m*sizeof(float)))
-    let r = result
+  ## HYP of the links of layout lo; the first smear allocates the device
+  ## memory for the box of its GpuGauge
+  discard
+
+proc setup[V: static int](h: var HypGpu[V]; g: GpuGauge[V]) =
+  ## the box fields and the reverse exchange for the box of g; collective
+  tic("HypGpu setup")
+  const L = siteLanes(V)
+  let lo = g.lo
+  let n = g.n
+  h.nb = g.box.nb
+  let nbo = when L == 1: h.nb div V else: h.nb  # outer sites of a box field
+  proc zeros(nf, st: int): GpuFields[V, gpuType(DColorMatrixV)] =
+    let m = 18*V*nf*st
+    let p = cast[ptr UncheckedArray[float]](gpuMalloc(m*sizeof(float)))
     onGpu(m):
-      for i in gpuRange(m): r[i] = 0.0
-  let m = 18*nb
-  result.v1x = zeros(12*m)
-  result.v1 = zeros(12*m)
-  result.v2x = zeros(12*m)
-  result.v2 = zeros(12*m)
-  result.v3x = zeros(4*18*n)
-  result.cf = zeros(4*m)
-  result.c3 = zeros(4*m)
-  result.c1 = zeros(12*m)
-  result.c2 = zeros(12*m)
+      for i in gpuRange(m): p[i] = 0.0
+    GpuFields[V, gpuType(DColorMatrixV)](f: gpuFieldView(lo, DColorMatrixV, p), st: st)
+  h.v1x = zeros(12, nbo)
+  h.v1 = zeros(12, nbo)
+  h.v2x = zeros(12, nbo)
+  h.v2 = zeros(12, nbo)
+  h.v3x = zeros(4, lo.nSitesOuter)
+  h.cf = zeros(4, nbo)
+  h.c3 = zeros(4, nbo)
+  h.c1 = zeros(12, nbo)
+  h.c2 = zeros(12, nbo)
   toc("fields")
+  # one exchange for the 4 directions: box lane k of cf[mu] is lane
+  # mu V nbo + k of cf as one field, and goes to link mu n + l of the owner
+  # of its site, local lane l there
+  var sl: seq[SendList]
+  for mu in 0..3:
+    for s in g.rev:
+      sl.add SendList(sidx: int32(mu*V*nbo) + s.sidx, drank: s.drank, didx: int32(mu*n) + s.didx)
+  let gr = lo.comm.makeGatherMap(sl)
+  h.rx = newGpuHaloEx[float](gr, 18, 4*V*nbo, V, lo.comm, blocks = true)
+  let rp = recvPos(gr, V)
+  var cnt = newSeq[int32](4*n)
+  for d in gr.rdest: inc cnt[d]
+  h.nq = 0
+  for c in cnt: h.nq = max(h.nq, int c)
+  var rq = newSeq[int32](h.nq*4*n)
+  for k in 0..<rq.len: rq[k] = -1
+  for d in 0..<4*n: cnt[d] = 0
+  for k, d in gr.rdest:
+    rq[int(cnt[d])*4*n + d] = rp[k]
+    inc cnt[d]
+  h.rq = rq.toDevice
+  toc("exchange")
 
 proc free*[V: static int](h: var HypGpu[V]) =
-  gpuFree(h.nbr)
-  gpuFree(h.ord)
-  for p in [h.v1x, h.v1, h.v2x, h.v2, h.v3x, h.cf, h.c3, h.c1, h.c2]: gpuFree(p)
-  for mu in 0..3:
-    h.ex[mu].free
-    h.rv[mu].free
+  if h.nb != 0:
+    for x in [h.v1x, h.v1, h.v2x, h.v2, h.v3x, h.cf, h.c3, h.c1, h.c2]: gpuFree(x.f.d.p)
+    h.rx.free
+    if h.rq != nil: gpuFree(h.rq)
+  h = default(typeof h)
+
+template staple(s, al, x, y, e, fnu, fmu, bnu, fmubnu: untyped) =
+  ## s += al S(X, Y) = al (X(e) Y(fnu) X(fmu)^+ + X(bnu)^+ Y(bnu) X(fmubnu))
+  s += al*(x[e] * y[fnu] * x[fmu].adj)
+  s += al*(x[bnu].adj * y[bnu] * x[fmubnu])
+
+template symderiv(hit, s, x, y, cx, cy, e, fnu, fmu, bnu, fmubnu, has: untyped) =
+  ## s += the derivative of the staples S(X, Y) with the chains cx, cy, as
+  ## symderiv of hypsmear2, the terms with has(j) for their chain site j;
+  ## hit = true if a staple is there.  has is a run time test, so that every
+  ## term stays a block of its own.
+  if fnu.valid and fmu.valid and (has(e) or has(fnu) or has(fmu)):
+    hit = true
+    if has(e): s += cx[e] * y[fnu] * x[fmu].adj
+    if has(fnu): s += x[e] * cy[fnu] * x[fmu].adj
+    if has(fmu): s += x[e] * y[fnu] * cx[fmu].adj
+  if bnu.valid and fmubnu.valid and (has(bnu) or has(fmubnu)):
+    hit = true
+    if has(bnu): s += (cx[bnu].adj * y[bnu] + x[bnu].adj * cy[bnu]) * x[fmubnu]
+    if has(fmubnu): s += x[bnu].adj * y[bnu] * cx[fmubnu]
+
+proc smear*[V: static int](h: var HypGpu[V]; c: HypCoefs; g: var GpuGauge[V]; fl: ptr UncheckedArray[float]) =
+  ## fl = the smeared links of g.u, like g.u
+  tic("hyp smear")
+  if h.nb == 0: h.setup(g)
+  if g.box.nb != h.nb: qexError "HypGpu: a GpuGauge with another box than at the first smear"
+  g.update
+  toc("exchange")
+  let b = g.box
+  let hu = rd(g.halos)
+  let v1x = h.v1x
+  let v1 = h.v1
+  let v2x = h.v2x
+  let v2 = h.v2
+  let v3x = h.v3x
+  let fv = links(g.lo, fl)
+  let a1 = c.alpha1/2
+  let a2 = c.alpha2/4
+  let a3 = c.alpha3/6
+  let m1 = 1 - c.alpha1
+  let m2 = 1 - c.alpha2
+  let m3 = 1 - c.alpha3
+  forBox(b, 12, q, e):  # level 1
+    let mu = q div 3  # q = ix(mu, nu)
+    let nu = q - 3*mu + int(q - 3*mu >= mu)
+    let fmu = b.nbrFwd(mu, e)
+    let fnu = b.nbrFwd(nu, e)
+    let bnu = b.nbrBck(nu, e)
+    if fmu.valid and fnu.valid and bnu.valid:
+      let fmubnu = b.nbrBck(nu, fmu)
+      if fmubnu.valid:
+        var s {.noInit.}, r {.noInit.}: evalType(fv[0][e])
+        s := m1*hu[mu][e]
+        staple(s, a1, hu[nu], hu[mu], e, fnu, fmu, bnu, fmubnu)
+        v1x[q][e] := s
+        r.projectU s
+        v1[q][e] := r
+  toc("level 1")
+  b.fill(v1, 12)
+  toc("fill")
+  forBox(b, 12, q, e):  # level 2
+    let mu = q div 3
+    let nu = q - 3*mu + int(q - 3*mu >= mu)
+    let fmu = b.nbrFwd(mu, e)
+    if fmu.valid:
+      var s {.noInit.}, r {.noInit.}: evalType(fv[0][e])
+      s := m2*hu[mu][e]
+      for a in 0..3:
+        if a != mu and a != nu:
+          let fa = b.nbrFwd(a, e)
+          let ba = b.nbrBck(a, e)
+          if fa.valid and ba.valid:
+            let fmuba = b.nbrBck(a, fmu)
+            if fmuba.valid:
+              let k = 6 - mu - nu - a
+              staple(s, a2, rd(v1[ix(a, k)]), rd(v1[ix(mu, k)]), e, fa, fmu, ba, fmuba)
+      v2x[q][e] := s
+      r.projectU s
+      v2[q][e] := r
+  toc("level 2")
+  b.fill(v2, 12)
+  toc("fill")
+  forLocal(b, 4, mu, e):  # level 3
+    let fmu = b.nbrFwd(mu, e)
+    var s {.noInit.}, r {.noInit.}: evalType(fv[0][e])
+    s := m3*hu[mu][e]
+    for nu in 0..3:
+      if nu != mu:
+        let fnu = b.nbrFwd(nu, e)
+        let bnu = b.nbrBck(nu, e)
+        let fmubnu = b.nbrBck(nu, fmu)
+        staple(s, a3, rd(v2[ix(nu, mu)]), rd(v2[ix(mu, nu)]), e, fnu, fmu, bnu, fmubnu)
+    v3x[mu][e] := s
+    r.projectU s
+    fv[mu][e] := r
+  toc("level 3")
+
+proc force*[V: static int](h: HypGpu[V]; c: HypCoefs; g: GpuGauge[V]; fl, f, sg: ptr UncheckedArray[float];
+                           ne: int; p: ptr UncheckedArray[float]) =
+  ## p += TAH(F U^+) link by link, F the force on the thin links U = g.u of the
+  ## chain e sg f on the smeared links fl of smear, e = 1 on the even and -1
+  ## on the odd sites (the first ne lanes are even): for f the one link
+  ## forces of outerM and sg of stagSigns, smearedOneLinkForce of staghmc_sh
+  ## with the pullback of hypsmear2.  Uses the levels of the last smear, of
+  ## g.u, and the halo of g it exchanged.
+  tic("hyp force")
+  if g.box.nb != h.nb: qexError "HypGpu: force before a smear, or a GpuGauge with another box than at the first smear"
+  const L = siteLanes(V)
+  let lo = g.lo
+  let n = g.n
+  let b = g.box
+  let hu = g.halos
+  let v1x = h.v1x
+  let v1 = h.v1
+  let v2x = h.v2x
+  let v2 = h.v2
+  let v3x = h.v3x
+  let cf = h.cf
+  let c3 = h.c3
+  let c2 = h.c2
+  let c1 = h.c1
+  let fv = links(lo, fl)
+  let ch = links(lo, f)
+  let pv = links(lo, p)
+  let sv = GpuFields[V, gpuType(Dvec0)](f: gpuFieldView(lo, Dvec0, sg), st: lo.nSitesOuter)  # field mu: the signs of U_mu(x)
+  let a1 = c.alpha1/2
+  let a2 = c.alpha2/4
+  let a3 = c.alpha3/6
+  let m1 = 1 - c.alpha1
+  let m2 = 1 - c.alpha2
+  let m3 = 1 - c.alpha3
+  # a level l stores the derivative r of its P in cl, which its readers
+  # scale: the chain of the level below is a_l r, the force on the thin
+  # links through the same pair (1-alpha_l) r
+  forLocal(b, 4, mu, e):  # level 3: c3 = r; zero on the lanes of other ranks, which it never writes
+    let sc = if L*e[] < ne: 1.0 else: -1.0
+    var x {.noInit.}, r {.noInit.}: evalType(fv[0][e])
+    x := (sc*sv[mu][e]) * ch[mu][e]
+    r.projectUderiv(fv[mu][e], v3x[mu][e], x)
+    c3[mu][e] := r
+  toc("level 3")
+  b.fill(c3, 4)
+  toc("fill")
+  forBox(b, 12, q, e):  # level 2: c2 = r of the chain a3 s, s the staple sums with a chain site of this rank
+    template ours(j: untyped): bool = b.owns(j)
+    let mu = q div 3  # q = ix(mu, nu)
+    let nu = q - 3*mu + int(q - 3*mu >= mu)
+    let fmu = b.nbrFwd(mu, e)
+    let fnu = b.nbrFwd(nu, e)
+    let bnu = b.nbrBck(nu, e)
+    let fmubnu = if fmu.valid: b.nbrBck(nu, fmu) else: fmu
+    var s {.noInit.}, r {.noInit.}: evalType(fv[0][e])
+    s := 0
+    var hit = false
+    symderiv(hit, s, rd(v2[ix(nu, mu)]), rd(v2[q]), rd(c3[nu]), rd(c3[mu]), e, fnu, fmu, bnu, fmubnu, ours)
+    if hit:
+      r.projectUderiv(v2[q][e], v2x[q][e], a3*s)
+      c2[q][e] := r
+    else:
+      c2[q][e] := 0
+  toc("level 2")
+  b.fill(c2, 12)
+  toc("fill")
+  forBox(b, 12, q, e):  # level 1: c1 = r of the chain a2 s, s the staple sums
+    template inBox(j: untyped): bool = j[] < b.nb  # always for a valid j
+    let mu = q div 3
+    let nu = q - 3*mu + int(q - 3*mu >= mu)
+    let fmu = b.nbrFwd(mu, e)
+    let fnu = b.nbrFwd(nu, e)
+    let bnu = b.nbrBck(nu, e)
+    var s {.noInit.}, r {.noInit.}: evalType(fv[0][e])
+    s := 0
+    var hit = false
+    if fmu.valid and fnu.valid and bnu.valid and b.nbrBck(nu, fmu).valid:
+      for a in 0..3:
+        if a != mu and a != nu:
+          let k = 6 - mu - nu - a
+          let fa = b.nbrFwd(a, e)
+          let ba = b.nbrBck(a, e)
+          let fmuba = b.nbrBck(a, fmu)
+          symderiv(hit, s, rd(v1[ix(a, nu)]), rd(v1[q]), rd(c2[ix(a, k)]), rd(c2[ix(mu, k)]), e, fa, fmu, ba, fmuba, inBox)
+    if hit:
+      r.projectUderiv(v1[q][e], v1x[q][e], a2*s)
+      c1[q][e] := r
+    else:
+      c1[q][e] := 0
+  toc("level 1")
+  b.fill(c1, 12)
+  toc("fill")
+  forBox(b, 4, mu, e):  # thin links: cf = a1 s + m3 c3 + sum_nu (m2 c2 + m1 c1), s the staple sums of c1
+    template inBox(j: untyped): bool = j[] < b.nb
+    let fmu = b.nbrFwd(mu, e)
+    var s {.noInit.}: evalType(fv[0][e])
+    s := 0
+    var hit = false
+    for nu in 0..3:
+      if nu != mu:
+        let fnu = b.nbrFwd(nu, e)
+        let bnu = b.nbrBck(nu, e)
+        let fmubnu = if fmu.valid: b.nbrBck(nu, fmu) else: fmu
+        symderiv(hit, s, rd(hu[nu]), rd(hu[mu]), rd(c1[ix(nu, mu)]), rd(c1[ix(mu, nu)]), e, fnu, fmu, bnu, fmubnu, inBox)
+    s := a1*s + m3*rd(c3[mu])[e]
+    for nu in 0..3:
+      if nu != mu:
+        s += m2*rd(c2[ix(mu, nu)])[e]
+        s += m1*rd(c1[ix(mu, nu)])[e]
+    cf[mu][e] := s
+  toc("thin links")
+  lo.comm.barrier  # peers may still read the previous force
+  h.rx.pack(cast[ptr UncheckedArray[float]](cf.f.d.p))
+  h.rx.start
+  h.rx.wait
+  toc("exchange")
+  let nq = h.nq
+  let rq = h.rq
+  let rb = gpuFieldView(lo, DColorMatrixV, h.rx.rbuf)
+  forLocal(b, 4, mu, e):  # p += TAH(F U^+), F = cf with what its lanes received
+    for l in 0..<L:
+      let k = L*e[] + l  # lane l of e
+      for t in 0..<nq:
+        let j = int rq[t*4*n + mu*n + k]
+        if j >= 0: cf[mu][SiteV[1](k)] += rb[SiteV[1](j)]
+    var r {.noInit.}: evalType(fv[0][e])
+    r.projectTAH(rd(cf[mu])[e] * rd(hu[mu])[e].adj)
+    pv[mu][e] += r
+  toc("TAH")
 
 # 3x3 complex matrices in kernels, loops unrolled so that the matrices stay
-# in registers; the results may not alias the arguments; products a b and
-# a b^+ are mmul and mmulNA of gaugeGpu
+# in registers; the results may not alias the arguments; the product a b is
+# mmul of gaugeGpu
 
 proc mulAN3(r: var M3; a, b: M3) {.gpuInline.} =
   ## r = a^+ b
@@ -175,18 +351,6 @@ proc mulAN3(r: var M3; a, b: M3) {.gpuInline.} =
       forStatic k, 0, 2: cmac(re, im, a[6*k+2*i], -a[6*k+2*i+1], b[6*k+2*j], b[6*k+2*j+1])
       r[6*i+2*j] = re
       r[6*i+2*j+1] = im
-
-proc mulc3(r: var M3; cr, ci: float; a, b: M3) {.gpuInline.} =
-  ## r += (cr + i ci) a b
-  forStatic i, 0, 2:
-    forStatic j, 0, 2:
-      var re, im = 0.0
-      forStatic k, 0, 2: cmac(re, im, a[6*i+2*k], a[6*i+2*k+1], b[6*k+2*j], b[6*k+2*j+1])
-      cmac(r[6*i+2*j], r[6*i+2*j+1], cr, ci, re, im)
-
-proc addc3(r: var M3; cr, ci: float; a: M3) {.gpuInline.} =
-  ## r += (cr + i ci) a
-  forStatic e, 0, 8: cmac(r[2*e], r[2*e+1], cr, ci, a[2*e], a[2*e+1])
 
 template adjEl(r, x: untyped; i, j, a, b, c, d, e, f, g, h: static int) =
   ## r_ij = x_ab x_cd - x_ef x_gh
@@ -209,20 +373,6 @@ proc det3(dr, di: var float; x, a: M3) {.gpuInline.} =
   ## dr + i di = det x = x_20 a_02 + x_21 a_12 + x_22 a_22 for a = adj x, as determinant
   dr = x[12]*a[4] - x[13]*a[5] + x[14]*a[10] - x[15]*a[11] + x[16]*a[16] - x[17]*a[17]
   di = x[12]*a[5] + x[13]*a[4] + x[14]*a[11] + x[15]*a[10] + x[16]*a[17] + x[17]*a[16]
-
-proc inv3(r: var M3; x: M3) {.gpuInline.} =
-  ## r = x^-1 = adj x/det x, as inverse
-  var dr, di: float
-  adj3(r, x)
-  det3(dr, di, x, r)
-  let dn = 1.0/(dr*dr + di*di)
-  let ir = dr*dn
-  let ii = -di*dn
-  forStatic e, 0, 8:
-    let a = r[2*e]
-    let b = r[2*e+1]
-    r[2*e] = ir*a - ii*b
-    r[2*e+1] = ir*b + ii*a
 
 proc fabs(x: float): float {.importc, header: "<math.h>".}  # |x| in kernels, as system's abs
 
@@ -287,470 +437,6 @@ proc usdev(r: var float; x: M3) {.gpuInline.} =
   adj3(a, x)
   det3(dr, di, x, a)
   r += (dr - 1.0)*(dr - 1.0) + di*di
-
-proc sylsolve3(x: var M3; a, c: M3) {.gpuInline.} =
-  ## x with a x + x a = c, as sylsolve: for d = adj a, t = tr a, s = tr d, r = det a,
-  ##   x = c0 c - c4 (a c + c a) + c2 a c a + c1 d c d - c2 (d c + c d)
-  ##   c2 = 1/(2 (s t - r)),  c0 = c2 (s + t^2),  c1 = c2 t/r,  c4 = c2 t
-  ## d is computed again for its terms, which keeps four matrices live
-  var d {.noInit.}, t {.noInit.}: M3
-  adj3(d, a)
-  let tr = a[0] + a[8] + a[16]
-  let ti = a[1] + a[9] + a[17]
-  let sr = d[0] + d[8] + d[16]
-  let si = d[1] + d[9] + d[17]
-  let rr = a[0]*d[0] - a[1]*d[1] + a[2]*d[6] - a[3]*d[7] + a[4]*d[12] - a[5]*d[13]
-  let ri = a[0]*d[1] + a[1]*d[0] + a[2]*d[7] + a[3]*d[6] + a[4]*d[13] + a[5]*d[12]
-  let er = 2.0*(sr*tr - si*ti - rr)
-  let ei = 2.0*(sr*ti + si*tr - ri)
-  let en = 1.0/(er*er + ei*ei)
-  let c2r = er*en
-  let c2i = -ei*en
-  let qr = sr + tr*tr - ti*ti
-  let qi = si + 2.0*tr*ti
-  let rn = 1.0/(rr*rr + ri*ri)
-  let tor = (tr*rr + ti*ri)*rn
-  let toi = (ti*rr - tr*ri)*rn
-  let c4r = c2r*tr - c2i*ti
-  let c4i = c2r*ti + c2i*tr
-  forStatic e, 0, 17: x[e] = 0.0
-  addc3(x, c2r*qr - c2i*qi, c2r*qi + c2i*qr, c)  # c0 c
-  mulc3(x, -c4r, -c4i, c, a)
-  mmul(t, a, c)
-  addc3(x, -c4r, -c4i, t)
-  mulc3(x, c2r, c2i, t, a)
-  adj3(d, a)
-  mulc3(x, -c2r, -c2i, c, d)
-  mmul(t, d, c)
-  addc3(x, -c2r, -c2i, t)
-  mulc3(x, c2r*tor - c2i*toi, c2r*toi + c2i*tor, t, d)  # c1 d c d
-
-template projUderiv3(r: untyped; lu, lx, lc, park, unpark: untyped) =
-  ## r = the derivative of projectU at x for the chain c, u = projectU(x),
-  ## as projectUderiv: z = (x^+ x)^-1/2, y = z^-1, s y + y s = u^+ c z,
-  ## r = c z - x (s + s^+).  lu, lx, lc load u, x, c into a matrix, and
-  ## r waits in memory through park and unpark while sylsolve3 runs, so
-  ## that the matrices stay in registers.
-  block:
-    var z {.noInit.}, y {.noInit.}, t1 {.noInit.}, t2 {.noInit.}: M3
-    lx(t1)
-    rsqrt3(z, t1)
-    inv3(y, z)
-    lc(t1)
-    mmul(r, t1, z)
-    lu(t1)
-    mulAN3(t2, t1, r)
-    park(r)
-    sylsolve3(t1, y, t2)
-    forStatic i, 0, 2:
-      forStatic j, 0, 2:
-        t2[6*i+2*j] = t1[6*i+2*j] + t1[6*j+2*i]
-        t2[6*i+2*j+1] = t1[6*i+2*j+1] - t1[6*j+2*i+1]
-    lx(y)
-    mmul(t1, y, t2)
-    unpark(r)
-    forStatic e, 0, 17: r[e] -= t1[e]
-
-template planeSite(i: untyped; np: static int; ord, q, k: untyped) =
-  ## plane q of np and site k of thread i: the planes of the 16 consecutive
-  ## sites of sub-group ord[b] in consecutive sub-groups of 16, which then
-  ## run close in time and share the loads of their neighbors in the caches,
-  ## each sub-group still loading 16 consecutive sites
-  let b = i div (16*np)
-  let r = i - b*(16*np)
-  let q = r div 16
-  let k = 16*int(ord[b]) + r - q*16
-
-template shellLinks(h, g: untyped) =
-  ## the locals of thin, for the links of g at box sites
-  let n {.inject.} = h.n
-  let u {.inject.} = g.u
-  let ro {.inject.} = h.ex[0].rofs
-  let rs {.inject.} = h.ex[0].rstr
-  let h0 {.inject.} = h.ex[0].rbuf
-  let h1 {.inject.} = h.ex[1].rbuf
-  let h2 {.inject.} = h.ex[2].rbuf
-  let h3 {.inject.} = h.ex[3].rbuf
-
-template thin(m: untyped; d, j: int) =
-  ## m = the thin link of direction d at box site j, in kernels with the locals of shellLinks
-  let jj = j
-  if jj < n:
-    mload(m, u, 18*d*n + lo18(V, jj), V)
-  else:
-    let p = jj - n
-    let hb = if d == 0: h0 elif d == 1: h1 elif d == 2: h2 else: h3
-    mload(m, hb, int ro[p], int rs[p])
-
-template staple(s: untyped; al: float; lx, ly: untyped; i, fnu, fmu, bnu, fmubnu: int) =
-  ## s += al S(X, Y) with lx(m, j), ly(m, j) loading X(j), Y(j) into m:
-  ## X(i) Y(fnu) X(fmu)^+ + X(bnu)^+ Y(bnu) X(fmubnu)
-  block:
-    var a {.noInit.}, b {.noInit.}, t {.noInit.}: M3
-    lx(a, i)
-    ly(b, fnu)
-    mmul(t, a, b)
-    lx(a, fmu)
-    mmulNA(b, t, a)
-    forStatic e, 0, 17: s[e] += al*b[e]
-    lx(a, bnu)
-    ly(b, bnu)
-    mulAN3(t, a, b)
-    lx(a, fmubnu)
-    mmul(b, t, a)
-    forStatic e, 0, 17: s[e] += al*b[e]
-
-template symderiv(hit, s: untyped; lx, ly, cx, cy: untyped; i, fnu, fmu, bnu, fmubnu, nl: int) =
-  ## s += the derivative of the staples S(X, Y) with the chains cx, cy, as
-  ## symderiv3 of hypsmear2, for lx, ly, cx, cy loading into m at j as in
-  ## staple: the terms with a chain site j < nl, all for nl = int.high.
-  ## hit = true if any staple is there.  A matrix is loaded again rather
-  ## than kept, as registers are short.
-  block:
-    var a {.noInit.}, b {.noInit.}, d {.noInit.}, t {.noInit.}: M3
-    if fnu >= 0 and fmu >= 0 and (i < nl or fnu < nl or fmu < nl):
-      hit = true
-      if i < nl:  # cx(i) Y(fnu) X(fmu)^+
-        cx(a, i)
-        ly(b, fnu)
-        mmul(t, a, b)
-        lx(a, fmu)
-        mmulNA(d, t, a)
-        forStatic e, 0, 17: s[e] += d[e]
-      if fnu < nl:  # X(i) cy(fnu) X(fmu)^+
-        lx(a, i)
-        cy(b, fnu)
-        mmul(t, a, b)
-        lx(a, fmu)
-        mmulNA(d, t, a)
-        forStatic e, 0, 17: s[e] += d[e]
-      if fmu < nl:  # X(i) Y(fnu) cx(fmu)^+
-        lx(a, i)
-        ly(b, fnu)
-        mmul(t, a, b)
-        cx(a, fmu)
-        mmulNA(d, t, a)
-        forStatic e, 0, 17: s[e] += d[e]
-    if bnu >= 0 and fmubnu >= 0 and (bnu < nl or fmubnu < nl):
-      hit = true
-      if bnu < nl:  # (cx(bnu)^+ Y(bnu) + X(bnu)^+ cy(bnu)) X(fmubnu)
-        cx(a, bnu)
-        ly(b, bnu)
-        mulAN3(t, a, b)
-        lx(a, bnu)
-        cy(b, bnu)
-        mulAN3(d, a, b)
-        forStatic e, 0, 17: t[e] += d[e]
-        lx(a, fmubnu)
-        mmul(d, t, a)
-        forStatic e, 0, 17: s[e] += d[e]
-      if fmubnu < nl:  # X(bnu)^+ Y(bnu) cx(fmubnu)
-        lx(a, bnu)
-        ly(b, bnu)
-        mulAN3(t, a, b)
-        cx(a, fmubnu)
-        mmul(d, t, a)
-        forStatic e, 0, 17: s[e] += d[e]
-
-proc smear*[V: static int](h: HypGpu[V]; c: HypCoefs; g: GpuGauge[V]; fl: ptr UncheckedArray[float]) =
-  ## fl = the smeared links of g.u, like g.u
-  tic("hyp smear")
-  getDefaultComm().barrier  # peers may still read the previous shell links
-  for mu in 0..3: h.ex[mu].pack(cast[ptr UncheckedArray[float]](addr g.u[18*mu*g.n]))
-  for mu in 0..3: h.ex[mu].start
-  for mu in 0..3: h.ex[mu].wait
-  toc("exchange")
-  shellLinks(h, g)
-  let nb = h.nb
-  let nt = n + h.nr
-  let ntp = 16*((nt + 15) div 16)  # nt padded to whole blocks of planeSite
-  let nbr = h.nbr
-  let ord = h.ord
-  let v1x = h.v1x
-  let v1 = h.v1
-  let v2x = h.v2x
-  let v2 = h.v2
-  let v3x = h.v3x
-  let a1 = c.alpha1/2
-  let a2 = c.alpha2/4
-  let a3 = c.alpha3/6
-  let m1 = 1 - c.alpha1
-  let m2 = 1 - c.alpha2
-  let m3 = 1 - c.alpha3
-  onGpu(12*ntp, 16):
-    for i in gpuRange(12*ntp):
-      planeSite(i, 12, ord, q, k)
-      if k < nt:
-        let mu = q div 3  # q = ix(mu, nu)
-        let nu = q - 3*mu + int(q - 3*mu >= mu)
-        let fmu = int nbr[mu*nb + k]
-        let fnu = int nbr[nu*nb + k]
-        let bnu = int nbr[(4+nu)*nb + k]
-        let fmubnu = if fmu >= 0 and bnu >= 0: int nbr[(4+nu)*nb + fmu] else: -1
-        if fnu >= 0 and fmubnu >= 0:
-          var s {.noInit.}, r {.noInit.}: M3
-          thin(r, mu, k)
-          forStatic e, 0, 17: s[e] = m1*r[e]
-          template lx(m, j: untyped) = thin(m, nu, j)
-          template ly(m, j: untyped) = thin(m, mu, j)
-          staple(s, a1, lx, ly, k, fnu, fmu, bnu, fmubnu)
-          let o = bo(V, q, nb, k)
-          forStatic e, 0, 17: v1x[o + e*V] = s[e]
-          projU3(r, s)
-          forStatic e, 0, 17: v1[o + e*V] = r[e]
-  toc("level 1")
-  onGpu(12*ntp, 16):
-    for i in gpuRange(12*ntp):
-      planeSite(i, 12, ord, q, k)
-      if k < nt:
-        let mu = q div 3  # q = ix(mu, nu)
-        let nu = q - 3*mu + int(q - 3*mu >= mu)
-        let fmu = int nbr[mu*nb + k]
-        if fmu >= 0:
-          var s {.noInit.}, r {.noInit.}: M3
-          thin(r, mu, k)
-          forStatic e, 0, 17: s[e] = m2*r[e]
-          for a in 0..3:
-            if a != mu and a != nu:
-              let b = 6 - mu - nu - a
-              let fa = int nbr[a*nb + k]
-              let ba = int nbr[(4+a)*nb + k]
-              let fmuba = if ba >= 0: int nbr[(4+a)*nb + fmu] else: -1
-              if fa >= 0 and fmuba >= 0:
-                template lx(m, j: untyped) = mload(m, v1, bo(V, ix(a, b), nb, j), V)
-                template ly(m, j: untyped) = mload(m, v1, bo(V, ix(mu, b), nb, j), V)
-                staple(s, a2, lx, ly, k, fa, fmu, ba, fmuba)
-          let o = bo(V, q, nb, k)
-          forStatic e, 0, 17: v2x[o + e*V] = s[e]
-          projU3(r, s)
-          forStatic e, 0, 17: v2[o + e*V] = r[e]
-  toc("level 2")
-  onGpu(4*16*((n + 15) div 16), 16):  # the local sub-groups come first in ord
-    for i in gpuRange(4*16*((n + 15) div 16)):
-      planeSite(i, 4, ord, mu, k)
-      if k < n:
-        let fmu = int nbr[mu*nb + k]
-        var w {.noInit.}, s {.noInit.}, r {.noInit.}: M3
-        thin(w, mu, k)
-        forStatic e, 0, 17: s[e] = m3*w[e]
-        for nu in 0..3:
-          if nu != mu:
-            let fnu = int nbr[nu*nb + k]
-            let bnu = int nbr[(4+nu)*nb + k]
-            let fmubnu = int nbr[(4+nu)*nb + fmu]
-            template lx(m, j: untyped) = mload(m, v2, bo(V, ix(nu, mu), nb, j), V)
-            template ly(m, j: untyped) = mload(m, v2, bo(V, ix(mu, nu), nb, j), V)
-            staple(s, a3, lx, ly, k, fnu, fmu, bnu, fmubnu)
-        let o = 18*mu*n + lo18(V, k)
-        forStatic e, 0, 17: v3x[o + e*V] = s[e]
-        projU3(r, s)
-        forStatic e, 0, 17: fl[o + e*V] = r[e]
-  toc("level 3")
-
-proc force*[V: static int](h: HypGpu[V]; c: HypCoefs; g: GpuGauge[V]; fl, f, sg: ptr UncheckedArray[float];
-                           ne: int; p: ptr UncheckedArray[float]) =
-  ## p += TAH(F U^+) link by link, F the force on the thin links U = g.u of the
-  ## chain e sg f on the smeared links fl of smear, e = 1 on the even and -1
-  ## on the odd sites: for f the one link forces of outerM and sg of
-  ## stagSigns, smearedOneLinkForce of staghmc_sh with the pullback of
-  ## hypsmear2.  Uses the levels of the last smear, of g.u.
-  tic("hyp force")
-  shellLinks(h, g)
-  let nb = h.nb
-  let nt = n + h.nr
-  let ntp = 16*((nt + 15) div 16)  # nt padded to whole blocks of planeSite
-  let nbr = h.nbr
-  let ord = h.ord
-  let v1x = h.v1x
-  let v1 = h.v1
-  let v2x = h.v2x
-  let v2 = h.v2
-  let v3x = h.v3x
-  let cf = h.cf
-  let c3 = h.c3
-  let c2 = h.c2
-  let c1 = h.c1
-  let a1 = c.alpha1/2
-  let a2 = c.alpha2/4
-  let a3 = c.alpha3/6
-  let m1 = 1 - c.alpha1
-  let m2 = 1 - c.alpha2
-  let m3 = 1 - c.alpha3
-  # a level l stores the derivative r of its P in cl, which its readers
-  # scale: the chain of the level below is a_l r, the force on the thin
-  # links through the same pair (1-alpha_l) r
-  onGpu(4*ntp, 16):  # level 3: c3 = r
-    for i in gpuRange(4*ntp):
-      planeSite(i, 4, ord, mu, k)
-      if k < nt:
-        let o = bo(V, mu, nb, k)
-        if k < n:
-          let ol = 18*mu*n + lo18(V, k)
-          let sc = if k < ne: sg[mu*n + k] else: -sg[mu*n + k]
-          var r {.noInit.}: M3
-          template lu(m: untyped) = mload(m, fl, ol, V)
-          template lx(m: untyped) = mload(m, v3x, ol, V)
-          template lc(m: untyped) =
-            mload(m, f, ol, V)
-            forStatic e, 0, 17: m[e] *= sc
-          template park(m: untyped) =
-            forStatic e, 0, 17: c3[o + e*V] = m[e]
-          template unpark(m: untyped) = mload(m, c3, o, V)
-          projUderiv3(r, lu, lx, lc, park, unpark)
-          forStatic e, 0, 17: c3[o + e*V] = r[e]
-        else:
-          forStatic e, 0, 17: c3[o + e*V] = 0.0
-  toc("level 3")
-  onGpu(12*ntp, 16):  # level 2: c2 = r of the chain a3 s, s the staple sums, where a staple is there, else 0
-    for i in gpuRange(12*ntp):
-      planeSite(i, 12, ord, q, k)
-      if k < nt:
-        let mu = q div 3  # q = ix(mu, nu)
-        let nu = q - 3*mu + int(q - 3*mu >= mu)
-        let fmu = int nbr[mu*nb + k]
-        let fnu = int nbr[nu*nb + k]
-        let bnu = int nbr[(4+nu)*nb + k]
-        let fmubnu = if fmu >= 0: int nbr[(4+nu)*nb + fmu] else: -1
-        var s {.noInit.}: M3
-        forStatic e, 0, 17: s[e] = 0.0
-        var hit = false
-        block:
-          template lx(m, j: untyped) = mload(m, v2, bo(V, ix(nu, mu), nb, j), V)
-          template ly(m, j: untyped) = mload(m, v2, bo(V, q, nb, j), V)
-          template cx(m, j: untyped) = mload(m, c3, bo(V, nu, nb, j), V)
-          template cy(m, j: untyped) = mload(m, c3, bo(V, mu, nb, j), V)
-          symderiv(hit, s, lx, ly, cx, cy, k, fnu, fmu, bnu, fmubnu, n)
-        let o = bo(V, q, nb, k)
-        if hit:
-          var r {.noInit.}: M3
-          template lu(m: untyped) = mload(m, v2, o, V)
-          template lx(m: untyped) = mload(m, v2x, o, V)
-          template lc(m: untyped) =
-            forStatic e, 0, 17: m[e] = a3*s[e]
-          template park(m: untyped) =
-            forStatic e, 0, 17: c2[o + e*V] = m[e]
-          template unpark(m: untyped) = mload(m, c2, o, V)
-          projUderiv3(r, lu, lx, lc, park, unpark)
-          forStatic e, 0, 17: c2[o + e*V] = r[e]
-        else:
-          forStatic e, 0, 17: c2[o + e*V] = 0.0
-  toc("level 2")
-  # the chain a2 s of level 1, s its staple sums, goes to c1, then a second
-  # kernel replaces it with r
-  onGpu(12*ntp, 16):  # level 1: c1 = a2 s
-    for i in gpuRange(12*ntp):
-      planeSite(i, 12, ord, q, k)
-      if k < nt:
-        let mu = q div 3  # q = ix(mu, nu)
-        let nu = q - 3*mu + int(q - 3*mu >= mu)
-        let fmu = int nbr[mu*nb + k]
-        let fnu = int nbr[nu*nb + k]
-        let bnu = int nbr[(4+nu)*nb + k]
-        var s {.noInit.}: M3
-        forStatic e, 0, 17: s[e] = 0.0
-        var hit = false
-        if fmu >= 0 and fnu >= 0 and bnu >= 0 and nbr[(4+nu)*nb + fmu] >= 0:
-          for a in 0..3:
-            if a != mu and a != nu:
-              let b = 6 - mu - nu - a
-              let fa = int nbr[a*nb + k]
-              let ba = int nbr[(4+a)*nb + k]
-              let fmuba = int nbr[(4+a)*nb + fmu]
-              template lx(m, j: untyped) = mload(m, v1, bo(V, ix(a, nu), nb, j), V)
-              template ly(m, j: untyped) = mload(m, v1, bo(V, q, nb, j), V)
-              template cx(m, j: untyped) = mload(m, c2, bo(V, ix(a, b), nb, j), V)
-              template cy(m, j: untyped) = mload(m, c2, bo(V, ix(mu, b), nb, j), V)
-              symderiv(hit, s, lx, ly, cx, cy, k, fa, fmu, ba, fmuba, int.high)
-        let o = bo(V, q, nb, k)
-        forStatic e, 0, 17: c1[o + e*V] = a2*s[e]
-  toc("level 1 sums")
-  onGpu(12*ntp, 16):  # level 1: c1 = r where a staple is there, elsewhere s = 0
-    for i in gpuRange(12*ntp):
-      planeSite(i, 12, ord, q, k)
-      if k < nt:
-        let mu = q div 3
-        let nu = q - 3*mu + int(q - 3*mu >= mu)
-        let fmu = int nbr[mu*nb + k]
-        let fnu = int nbr[nu*nb + k]
-        let bnu = int nbr[(4+nu)*nb + k]
-        var hit = false
-        if fmu >= 0 and fnu >= 0 and bnu >= 0 and nbr[(4+nu)*nb + fmu] >= 0:
-          for a in 0..3:
-            if a != mu and a != nu:
-              hit = hit or nbr[a*nb + k] >= 0 or nbr[(4+a)*nb + k] >= 0 and nbr[(4+a)*nb + fmu] >= 0
-        if hit:
-          let o = bo(V, q, nb, k)
-          var r {.noInit.}: M3
-          template lu(m: untyped) = mload(m, v1, o, V)
-          template lx(m: untyped) = mload(m, v1x, o, V)
-          template lc(m: untyped) = mload(m, c1, o, V)
-          template park(m: untyped) =
-            forStatic e, 0, 17: c1[o + e*V] = m[e]
-          template unpark(m: untyped) = mload(m, c1, o, V)
-          projUderiv3(r, lu, lx, lc, park, unpark)
-          forStatic e, 0, 17: c1[o + e*V] = r[e]
-  toc("level 1")
-  onGpu(4*ntp, 16):  # thin links: cf = a1 s + m3 c3 + sum_nu m2 c2 + m1 c1
-    for i in gpuRange(4*ntp):
-      planeSite(i, 4, ord, mu, k)
-      if k < nt:
-        let fmu = int nbr[mu*nb + k]
-        var s {.noInit.}, w {.noInit.}: M3
-        forStatic e, 0, 17: s[e] = 0.0
-        for nu in 0..3:
-          if nu != mu:
-            let fnu = int nbr[nu*nb + k]
-            let bnu = int nbr[(4+nu)*nb + k]
-            let fmubnu = if fmu >= 0: int nbr[(4+nu)*nb + fmu] else: -1
-            template lx(m, j: untyped) = thin(m, nu, j)
-            template ly(m, j: untyped) = thin(m, mu, j)
-            template cx(m, j: untyped) = mload(m, c1, bo(V, ix(nu, mu), nb, j), V)
-            template cy(m, j: untyped) = mload(m, c1, bo(V, ix(mu, nu), nb, j), V)
-            var hit = false
-            symderiv(hit, s, lx, ly, cx, cy, k, fnu, fmu, bnu, fmubnu, int.high)
-        let o = bo(V, mu, nb, k)
-        mload(w, c3, o, V)
-        forStatic e, 0, 17: s[e] = a1*s[e] + m3*w[e]
-        for nu in 0..3:
-          if nu != mu:
-            let oq = bo(V, ix(mu, nu), nb, k)
-            mload(w, c2, oq, V)
-            forStatic e, 0, 17: s[e] += m2*w[e]
-            mload(w, c1, oq, V)
-            forStatic e, 0, 17: s[e] += m1*w[e]
-        forStatic e, 0, 17: cf[o + e*V] = s[e]
-  toc("thin links")
-  getDefaultComm().barrier  # peers may still read the previous force
-  for mu in 0..3: h.rv[mu].pack(cast[ptr UncheckedArray[float]](addr cf[18*mu*nb]))
-  for mu in 0..3: h.rv[mu].start
-  for mu in 0..3: h.rv[mu].wait
-  toc("exchange")
-  let sl = h.ex[0].sslot
-  let nsl = h.ex[0].nslot
-  let qo = h.rv[0].rofs
-  let qs = h.rv[0].rstr
-  let r0 = h.rv[0].rbuf
-  let r1 = h.rv[1].rbuf
-  let r2 = h.rv[2].rbuf
-  let r3 = h.rv[3].rbuf
-  onGpu(4*n, 16):  # the force of the shell copies, then p += TAH(F U^+)
-    for i in gpuRange(4*n):
-      let mu = i div n
-      let k = i - mu*n
-      var s {.noInit.}, w {.noInit.}, r {.noInit.}: M3
-      mload(s, cf, bo(V, mu, nb, k), V)
-      for q in 0..<nsl:
-        let j = int sl[q*n + k]
-        if j >= 0:
-          let rb = if mu == 0: r0 elif mu == 1: r1 elif mu == 2: r2 else: r3
-          mload(w, rb, int qo[j], int qs[j])
-          forStatic e, 0, 17: s[e] += w[e]
-      let ol = 18*mu*n + lo18(V, k)
-      mload(w, u, ol, V)
-      mmulNA(r, s, w)
-      mtah(w, r)
-      forStatic e, 0, 17: p[ol + e*V] += w[e]
-  toc("combine")
 
 proc reunit*[V: static int](g: var GpuGauge[V]): array[2, tuple[avg, max: float]] =
   ## g.u = W exp(-i arg(det W)/3) for W = U (U^+U)^-1/2, as projectSU of the
