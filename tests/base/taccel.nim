@@ -131,7 +131,7 @@ proc checkBlocks(lo: auto): float =
   var rl: seq[RecvList]
   for j in 0..<5: rl.add RecvList(didx: int32 j, srank: int32((me + 1) mod nr), sidx: int32((3*j + 1) mod n))
   for j in 0..<3: rl.add RecvList(didx: int32(5 + j), srank: int32((me + nr - 1) mod nr), sidx: int32((7*j + 2) mod n))
-  let want = rl  # the gather map sorts rl
+  var want = rl  # a copy: the gather map sorts rl, and under refc a let shares it
   let gm = c.makeGatherMap(rl)
   let ex = newGpuHaloEx[float](gm, ne, n, V, c, blocks = true)
   ex.pack(f)
