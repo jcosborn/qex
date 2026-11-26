@@ -288,44 +288,6 @@ proc mtah*(r: var array[18, float]; a: array[18, float]) {.gpuInline.} =
         r[6*i+2*j] = 0.5*(a[6*i+2*j] - a[6*j+2*i])
         r[6*i+2*j+1] = 0.5*(a[6*i+2*j+1] + a[6*j+2*i+1])
 
-proc mexp*(r: var array[18, float]; a: array[18, float]) {.gpuInline.} =
-  ## r = exp(a) for anti-Hermitian a, as expAH: exp(a/2^k) by its Taylor
-  ## polynomial of degree 12 with |a/2^k|^2 <= 1/16, then squared k times
-  var n2 = 0.0
-  forStatic i, 0, 17: n2 += a[i]*a[i]
-  var s = 1.0
-  var k = 0
-  while n2 > 1.0/16.0:
-    n2 *= 0.25
-    s *= 0.5
-    inc k
-  var m {.noInit.}: array[18, float]
-  forStatic i, 0, 17: m[i] = s*a[i]
-  var m2 {.noInit.}, m3 {.noInit.}, t {.noInit.}: array[18, float]
-  mmul(m2, m, m)
-  mmul(m3, m2, m)
-  # r = 1 + m + m2/2! + ... + m12/12!, Horner in m3 as expPoly12
-  template poly(d, c2, c1, c0: untyped) =
-    forStatic i, 0, 17: d[i] = c2*m2[i] + c1*m[i]
-    forStatic i, 0, 2: d[8*i] += c0
-  const f = [1.0, 1.0, 1.0/2, 1.0/6, 1.0/24, 1.0/120, 1.0/720, 1.0/5040, 1.0/40320,
-             1.0/362880, 1.0/3628800, 1.0/39916800, 1.0/479001600]
-  var c {.noInit.}: array[18, float]
-  poly(c, f[11], f[10], f[9])
-  forStatic i, 0, 17: c[i] += f[12]*m3[i]
-  mmul(t, c, m3)
-  poly(c, f[8], f[7], f[6])
-  forStatic i, 0, 17: c[i] += t[i]
-  mmul(t, c, m3)
-  poly(c, f[5], f[4], f[3])
-  forStatic i, 0, 17: c[i] += t[i]
-  mmul(t, c, m3)
-  poly(r, f[2], 1.0, 1.0)
-  forStatic i, 0, 17: r[i] += t[i]
-  for j in 0..<k:
-    mmul(t, r, r)
-    forStatic i, 0, 17: r[i] = t[i]
-
 template link*(m: untyped; nu: static int; j: untyped) =
   ## m = U_nu at site j, local or from the halo, in kernels with the locals
   ## n, u, nb, ro, rs, h0..h3 of a GpuGauge
@@ -445,23 +407,14 @@ proc forceA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs; p: ptr Unc
 proc expUpdate*[V: static int](g: var GpuGauge[V]; p: ptr UncheckedArray[float]; t: float) =
   ## g.u = exp(t p) g.u link by link, as axexpmuly
   tic("gauge exp")
-  let n = g.n
-  let u = g.u
-  onGpu(4*n):
-    for i in gpuRange(4*n):
-      let mu = i div n
-      let k = i - mu*n
-      let o = 18*mu*n + lo18(V, k)
-      var a {.noInit.}, e {.noInit.}, x {.noInit.}, y {.noInit.}: array[18, float]
-      forStatic j, 0, 17: a[j] = t*p[o + j*V]
-      mexp(e, a)
-      mload(x, u, o, V)
-      mmul(y, e, x)
-      forStatic j, 0, 17: u[o + j*V] = y[j]
+  let u = g.linkField(g.u)
+  let q = g.linkField(p)
+  onGpu(4*g.n, 16):
+    for e in items(u):
+      u[e] := expAH(t*q[e]) * u[e]
   g.fresh = false
   toc("done")
 
 proc norm2*[V: static int](g: GpuGauge[V]; p: ptr UncheckedArray[float]): float =
   ## global sum of |p|^2 over the links, p like g.u
-  result = gpuSum(i, 4*18*g.n, 1, [p[i]*p[i]])[0]
-  getDefaultComm().allReduce(result)
+  g.linkField(p).norm2
