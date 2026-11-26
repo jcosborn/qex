@@ -152,14 +152,11 @@ type GpuSum*[T] = ref object
     mx*: int  # bit c: component c is a maximum (redMask)
     v: seq[T]  # the value of each host thread
     has: seq[bool]  # whether it handed one
-proc newGpuRed*[T](n: int; ops: openArray[GpuRedOp]): GpuSum[T] =
+proc newGpuSum*[T](n: int; ops: openArray[GpuRedOp] = []): GpuSum[T] =
   ## for kernels of up to n threads; ops: the operation of each component of
   ## T, sums past its end
   let nt = getMaxThreads()
   GpuSum[T](mx: redMask(ops), v: newSeq[T](nt), has: newSeq[bool](nt))
-proc newGpuSum*[T](n: int): GpuSum[T] =
-  ## every component a sum
-  newGpuRed[T](n, [])
 template free*(x: GpuSum) = discard
 template toGpu*(x: GpuSum): auto = addr x
 template getGpu*(x: GpuSum, g: ptr GpuSum): auto = g

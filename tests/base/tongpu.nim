@@ -608,7 +608,7 @@ proc norm2S(lo: Layout): float =
 proc redRange(n: int): array[2, float] =
   ## the sum and the largest of -(i + 1) over i < n through a GpuSum of a
   ## kernel; the threads without an index hand no value
-  var gs = newGpuRed[array[2, float]](n, [roSum, roMax])
+  var gs = newGpuSum[array[2, float]](n, [roSum, roMax])
   onGpu(n):
     var r: array[2, float]
     var has = false
@@ -638,7 +638,7 @@ proc redPart(n, m: int): GpuSum[float] =
   ## the largest of -(i + 1) over i < m from a kernel of n > m threads,
   ## m also below the host threads; the threads without an index hand no
   ## value
-  result = newGpuRed[float](n, [roMax])
+  result = newGpuSum[float](n, [roMax])
   let gs = result
   onGpu(n):
     var r = 0.0

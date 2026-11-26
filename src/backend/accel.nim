@@ -614,7 +614,7 @@ when backendIsGpu:
   template sumLen(T: typedesc): int =
     when T is array: len(T) else: 1
 
-  proc newGpuRed*[T](n: int; ops: openArray[GpuRedOp]): GpuSum[T] =
+  proc newGpuSum*[T](n: int; ops: openArray[GpuRedOp] = []): GpuSum[T] =
     ## for kernels of up to n threads; ops: the operation of each component
     ## of T, sums past its end
     const m = sumLen(T)
@@ -625,10 +625,6 @@ when backendIsGpu:
     result.h = cast[ptr UncheckedArray[float]](gpuMallocHost((m*sumHost + 1)*sizeof(float)))
     var z = 0.0
     gpuMemCpyToGpu(result.f, addr z, sizeof(float))
-
-  proc newGpuSum*[T](n: int): GpuSum[T] =
-    ## every component a sum
-    newGpuRed[T](n, [])
 
   proc free*(x: GpuSum) =
     ## the device and host blocks; a second call does nothing
