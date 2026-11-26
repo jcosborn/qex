@@ -621,6 +621,19 @@ proc redRange(n: int): array[2, float] =
   result = gs.value
   gs.free
 
+proc redEmpty(lo: Layout): array[5, float] =
+  ## four sums over a subset without sites, the first reduction of four
+  ## values in this program, and |x|^2 of that subset: zeros
+  var a = lo.ColorVector()
+  a := 1
+  let x = toGpu(a)
+  type S = typeof(x.even)
+  let s = S(f: x, lo: 0, hi: 0)
+  let k = siteRed(s, e, [roSum, roSum, roSum, roSum]):
+    let q = simdSum(norm2(x[e]))
+    [q, q, q, q]
+  [k[0], k[1], k[2], k[3], s.norm2]
+
 suite "reductions":
   test "sums and a maximum over the sites of a field view":
     let d = reds(lo)
@@ -636,6 +649,9 @@ suite "reductions":
   test "a sum and a maximum of a kernel, threads without a value":
     check redRange(3) == [-6.0, -1.0]
     check redRange(1000) == [-500500.0, -1.0]
+
+  test "sums over a subset without sites":
+    check redEmpty(lo) == [0.0, 0.0, 0.0, 0.0, 0.0]
 
 proc projections(lo: Layout): array[3, float] =
   ## |a - b|^2/|b|^2 of projectU, projectUderiv(r, u, x, c) and

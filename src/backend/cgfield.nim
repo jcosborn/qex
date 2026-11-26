@@ -209,8 +209,8 @@ proc viewRed[N: static int](n: int; ops: array[N, GpuRedOp]): GpuSum[array[N, fl
   ## largest launch so far
   var s {.global.}: GpuSum[array[N, float]]
   var sn {.global.} = 0  # the threads s has room for
-  if sn < n:
-    if sn > 0: s.free
+  if s.isNil or sn < n:  # also n = 0, a rank without sites
+    if not s.isNil: s.free
     s = newGpuSum[array[N, float]](n)
     sn = n
   s.mx = redMask(ops)
