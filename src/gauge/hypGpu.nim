@@ -27,8 +27,8 @@ import gauge/[hypsmear, gaugeGpu]
 import comms/[gather, halogpu]
 import backend/[accel, cgfield]
 import physics/qcdTypes
-import base/metaUtils
 import std/math
+export accel  # siteRed of reunit captures a GpuSum, whose toGpu the program instantiating reunit needs
 export halogpu  # rd of a GpuHalos in a kernel finds the [] of its views where the program instantiates smear
 getOptimPragmas()
 
@@ -45,8 +45,6 @@ type
     rx*: GpuHaloEx[float]  # cf on the box lanes of sites of other ranks, to their owners
     rq*: ptr UncheckedArray[int32]  # [nq][4n]: receive positions of rx for each local link mu*n + lane, -1 for none
     nq*: int
-
-  M3 = array[18, float]  # 3x3 complex matrix, U_ab at 6a+2b (re) and 6a+2b+1 (im)
 
 template ix(mu, nu: untyped): untyped = 3*mu + (if nu < mu: nu else: nu-1)
 
@@ -339,156 +337,20 @@ proc force*[V: static int](h: HypGpu[V]; c: HypCoefs; g: GpuGauge[V]; fl, f, sg:
     pv[mu][e] += r
   toc("TAH")
 
-# 3x3 complex matrices in kernels, loops unrolled so that the matrices stay
-# in registers; the results may not alias the arguments; the product a b is
-# mmul of gaugeGpu
-
-proc mulAN3(r: var M3; a, b: M3) {.gpuInline.} =
-  ## r = a^+ b
-  forStatic i, 0, 2:
-    forStatic j, 0, 2:
-      var re, im = 0.0
-      forStatic k, 0, 2: cmac(re, im, a[6*k+2*i], -a[6*k+2*i+1], b[6*k+2*j], b[6*k+2*j+1])
-      r[6*i+2*j] = re
-      r[6*i+2*j+1] = im
-
-template adjEl(r, x: untyped; i, j, a, b, c, d, e, f, g, h: static int) =
-  ## r_ij = x_ab x_cd - x_ef x_gh
-  r[6*i+2*j] = x[6*a+2*b]*x[6*c+2*d] - x[6*a+2*b+1]*x[6*c+2*d+1] - x[6*e+2*f]*x[6*g+2*h] + x[6*e+2*f+1]*x[6*g+2*h+1]
-  r[6*i+2*j+1] = x[6*a+2*b]*x[6*c+2*d+1] + x[6*a+2*b+1]*x[6*c+2*d] - x[6*e+2*f]*x[6*g+2*h+1] - x[6*e+2*f+1]*x[6*g+2*h]
-
-proc adj3(r: var M3; x: M3) {.gpuInline.} =
-  ## r = the adjugate of x, as adjugate
-  adjEl(r, x, 0, 0, 1, 1, 2, 2, 1, 2, 2, 1)
-  adjEl(r, x, 0, 1, 2, 1, 0, 2, 2, 2, 0, 1)
-  adjEl(r, x, 0, 2, 0, 1, 1, 2, 0, 2, 1, 1)
-  adjEl(r, x, 1, 0, 1, 2, 2, 0, 1, 0, 2, 2)
-  adjEl(r, x, 1, 1, 2, 2, 0, 0, 2, 0, 0, 2)
-  adjEl(r, x, 1, 2, 0, 2, 1, 0, 0, 0, 1, 2)
-  adjEl(r, x, 2, 0, 1, 0, 2, 1, 1, 1, 2, 0)
-  adjEl(r, x, 2, 1, 2, 0, 0, 1, 2, 1, 0, 0)
-  adjEl(r, x, 2, 2, 0, 0, 1, 1, 0, 1, 1, 0)
-
-proc det3(dr, di: var float; x, a: M3) {.gpuInline.} =
-  ## dr + i di = det x = x_20 a_02 + x_21 a_12 + x_22 a_22 for a = adj x, as determinant
-  dr = x[12]*a[4] - x[13]*a[5] + x[14]*a[10] - x[15]*a[11] + x[16]*a[16] - x[17]*a[17]
-  di = x[12]*a[5] + x[13]*a[4] + x[14]*a[11] + x[15]*a[10] + x[16]*a[17] + x[17]*a[16]
-
-proc fabs(x: float): float {.importc, header: "<math.h>".}  # |x| in kernels, as system's abs
-
-proc rsqrt3(z: var M3; x: M3) {.gpuInline.} =
-  ## z = (x^+ x + 1e-20)^-1/2, as projectUrsqrt: with t = x^+ x + 1e-20, its
-  ## eigenvalues l_k from tr t, tr t^2 and det t as eigs3, and
-  ## z = c0 + c1 t + c2 t^2 as rsqrtPHM3f
-  var t {.noInit.}, t2 {.noInit.}: M3
-  var det, deti: float
-  mulAN3(t, x, x)
-  forStatic i, 0, 2: t[8*i] += 1e-20
-  mmul(t2, t, t)
-  adj3(z, t)
-  det3(det, deti, t, z)
-  let tr = t[0] + t[8] + t[16]
-  let p2 = t2[0] + t2[8] + t2[16]
-  let tr3 = (1.0/3.0)*tr
-  let p23 = (1.0/3.0)*p2
-  let tr32 = tr3*tr3
-  let q = fabs(0.5*(p23-tr32))
-  let r = 0.25*tr3*(5*tr32-p2) - 0.5*det
-  let sq = sqrt(q)
-  let sq3 = q*sq
-  let isq3 = 1.0/(if sq3 > 1.0/3e38: sq3 else: 1.0/3e38)  # eigs3 clamps 1/sq3 to 3e38
-  let z1 = r*isq3
-  let rsq3 = if z1 > 1.0: 1.0 elif z1 < -1.0: -1.0 else: z1
-  let th = (1.0/3.0)*arccos(rsq3)
-  let st = sin(th)
-  let ct = cos(th)
-  let sqc = sq*ct
-  let sqs = 1.73205080756887729352*sq*st  # sqrt(3)
-  let ll = tr3 + sqc
-  let l0 = tr3 - 2*sqc
-  let l1 = ll + sqs
-  let l2 = ll - sqs
-  let sl0 = sqrt(fabs(l0))
-  let sl1 = sqrt(fabs(l1))
-  let sl2 = sqrt(fabs(l2))
-  let u = sl0 + sl1 + sl2
-  let w = sl0 * sl1 * sl2
-  let di = 1.0/(w*(sl0+sl1)*(sl0+sl2)*(sl1+sl2))
-  let c0 = (w*u*u+l0*sl0*(l1+l2)+l1*sl1*(l0+l2)+l2*sl2*(l0+l1))*di
-  let c1 = -(tr*u+w)*di
-  let c2 = u*di
-  forStatic e, 0, 17: z[e] = c1*t[e] + c2*t2[e]
-  forStatic i, 0, 2: z[8*i] += c0
-
-proc projU3(r: var M3; x: M3) {.gpuInline.} =
-  ## r = x (x^+ x)^-1/2, as projectU
-  var z {.noInit.}: M3
-  rsqrt3(z, x)
-  mmul(r, x, z)
-
-proc usdev(r: var float; x: M3) {.gpuInline.} =
-  ## r = |x^+ x - 1|^2 + |det x - 1|^2, as checkSU of a matrix
-  var t {.noInit.}, a {.noInit.}: M3
-  var dr, di: float
-  mulAN3(t, x, x)
-  forStatic i, 0, 2: t[8*i] -= 1.0
-  r = 0.0
-  forStatic e, 0, 17: r += t[e]*t[e]
-  adj3(a, x)
-  det3(dr, di, x, a)
-  r += (dr - 1.0)*(dr - 1.0) + di*di
-
 proc reunit*[V: static int](g: var GpuGauge[V]): array[2, tuple[avg, max: float]] =
-  ## g.u = W exp(-i arg(det W)/3) for W = U (U^+U)^-1/2, as projectSU of the
-  ## host links, and checkSU of the links before and after: with d of
-  ## usdev per link, avg = sqrt(sum d/(20 links)), max = sqrt(max d/20)
-  const nm = 128  # links per partial maximum
-  let n = g.n
-  let u = g.u
-  let nl = 4*n
-  let np = (nl + nm - 1) div nm
-  let d = cast[ptr UncheckedArray[float]](gpuMalloc(2*nl*sizeof(float)))
-  let dp = cast[ptr UncheckedArray[float]](gpuMalloc(2*np*sizeof(float)))
-  onGpu(nl):
-    for i in gpuRange(nl):
-      let mu = i div n
-      let k = i - mu*n
-      let o = 18*mu*n + lo18(V, k)
-      var x {.noInit.}, w {.noInit.}, a {.noInit.}: M3
-      var dr, di: float
-      forStatic e, 0, 17: x[e] = u[o + e*V]
-      usdev(d[i], x)
-      projU3(w, x)
-      adj3(a, w)
-      det3(dr, di, w, a)
-      let p = -(1.0/3.0)*arctan2(di, dr)
-      let cr = cos(p)
-      let ci = sin(p)
-      forStatic e, 0, 8:
-        let re = cr*w[2*e] - ci*w[2*e+1]
-        w[2*e+1] = cr*w[2*e+1] + ci*w[2*e]
-        w[2*e] = re
-      forStatic e, 0, 17: u[o + e*V] = w[e]
-      usdev(d[nl + i], w)
-  onGpu(2*np):
-    for t in gpuRange(2*np):
-      let h = t div np
-      let c = t - h*np
-      var m = 0.0
-      for j in c*nm ..< min(nl, (c+1)*nm):
-        if d[h*nl + j] > m: m = d[h*nl + j]
-      dp[t] = m
-  var hp = newSeq[float](2*np)
-  gpuMemCpyToCpu(addr hp[0], dp, 2*np*sizeof(float))
-  var s = gpuSum(i, nl, 2, [d[i], d[nl + i]])
-  getDefaultComm().allReduce(addr s[0], 2)
+  ## g.u = projectSU of its links, and checkSU of the links before and
+  ## after: with d = |U^+ U - 1|^2 + |det U - 1|^2 per link,
+  ## avg = sqrt(sum d/(20 links)), max = sqrt(max d/20)
+  let u = g.linkField(g.u)
+  let ur = rd(u)
+  let d = siteRed(u, e, [roSum, roSum, roMax, roMax]):
+    var w {.noInit.}: evalType(u[e])
+    let d0 = ur[e].checkSU
+    w.projectSU ur[e]
+    u[e] := w
+    let d1 = w.checkSU
+    [float(simdSum(d0)), float(simdSum(d1)), float(simdMax(d0)), float(simdMax(d1))]
+  g.fresh = false
   let c = 20.0
   let v = 4.0*float(g.lo.physVol)
-  for h in 0..1:
-    var m = 0.0
-    for t in 0..<np: m = max(m, hp[h*np + t])
-    rankMax(m)
-    result[h] = (avg: sqrt(s[h]/(c*v)), max: sqrt(m/c))
-  gpuFree(d)
-  gpuFree(dp)
-  g.fresh = false
+  for h in 0..1: result[h] = (avg: sqrt(d[h]/(c*v)), max: sqrt(d[2+h]/c))
