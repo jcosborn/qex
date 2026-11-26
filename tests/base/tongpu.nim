@@ -657,13 +657,17 @@ proc redPart(n, m: int): GpuSum[float] =
     gs.reduce(r, has)
 
 suite "reductions":
+  # The maxima are |a|^2 of one site.  Lane by lane (devices, -d:gpuSimd=false)
+  # fast math contracts its products otherwise than the SIMD threads code does.
   test "sums and a maximum over the sites of a field view":
     let d = reds(lo)
-    check d[0] <= 1e-13 and d[1] <= 1e-13 and d[2] == 0.0 and d[3] == 0.0
+    when backendIsGpu or not gpuSimd: check d[0] <= 1e-13 and d[1] <= 1e-13 and d[2] <= 1e-13 and d[3] == 0.0
+    else: check d[0] <= 1e-13 and d[1] <= 1e-13 and d[2] == 0.0 and d[3] == 0.0
 
   test "a maximum over fewer sites than threads":
     let d = redFew(lo)
-    check d[0] == 0.0 and d[1] <= 1e-13
+    when backendIsGpu or not gpuSimd: check d[0] <= 1e-13 and d[1] <= 1e-13
+    else: check d[0] == 0.0 and d[1] <= 1e-13
 
   test "|x|^2 of a single precision field view":
     check norm2S(lo) <= 1e-6
