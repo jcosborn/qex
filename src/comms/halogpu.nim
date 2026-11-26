@@ -839,8 +839,12 @@ template `[]`*[V: static int; T; L: static int](x: GpuHaloView[V,T]; e: SiteV[L]
   when V == L and not backendIsGpu:
     cast[ptr T](if e[] < x.n: cast[int](x.f) + e[]*sizeof(T) else: cast[int](x.h) + (e[] - x.n)*sizeof(T))[]
   else:
-    cast[ptr T](if e[] div V < x.n: cast[int](x.f) + (e[] div V)*sizeof(T)
-                else: cast[int](x.h) + (e[] div V - x.n)*sizeof(T))[][asSimd(e[] mod V)]
+    # the pointer in a local: icx (OpenMP offload) rejects the address of a
+    # member of `*(T*)(i)` or `((T*)(i))[0]` in a target region ("expected
+    # addressable lvalue in 'map' clause")
+    (let hvP = cast[ptr T](if e[] div V < x.n: cast[int](x.f) + (e[] div V)*sizeof(T)
+                           else: cast[int](x.h) + (e[] div V - x.n)*sizeof(T));
+     hvP[][asSimd(e[] mod V)])
 
 template planeSite(i: untyped; np: int; od, q, k: untyped) =
   ## field q of np and box lane k of thread i: the np fields of the 16 lanes
