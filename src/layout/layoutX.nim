@@ -106,8 +106,12 @@ proc newLayoutX*(comm: Comm; lat: openArray[int]; V: static[int];
     ig.setLen(nd)
     partitionGeom(og, ig, lg, V, 1)
   else:
+    var nl = 1
     for i in 0..<nd:
       og[i] = lg[i] div ig[i]
+      nl *= ig[i]
+    if nl != V:  # the layout would hold nl lanes where its fields count V
+      raise newException(ValueError, &"inner geometry {ig} holds {nl} lanes, the layout {V}")
   echo "#innerGeom:" & $ig
   echo "#outerGeom:" & $og
 

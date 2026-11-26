@@ -105,6 +105,9 @@ proc run(lat, rg, ig: seq[int]) =
   check(bad == 0 and hc == 0 and ha == 0)
 
 suite "split dimensions with 2 sites per lane":
+  test "an inner geometry with other lanes than the layout stops":
+    expect ValueError:
+      discard newLayout(@[8,8,8,8*nRanks], 8, @[1,1,1,nRanks], @[2,2,2,2])
   case nRanks
   of 1:
     test "t outer 2, not split": run(@[8,8,8,4], @[1,1,1,1], @[2,2,1,2])
