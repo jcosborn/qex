@@ -55,10 +55,12 @@ template pair*(tu: var Turns; row: string; a, b: untyped) =
       a
       b
     for p in 0..1:
+      commsBarrier()  # every block starts on all ranks together
       for r in 0..<tu.reps:
         let s = getMonoTime()
         a
         ta[p][r] = secs(s, getMonoTime())
+      commsBarrier()
       for r in 0..<tu.reps:
         let s = getMonoTime()
         b
