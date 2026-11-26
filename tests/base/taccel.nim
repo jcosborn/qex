@@ -484,14 +484,21 @@ proc boxCheck(lo: auto; sites: static bool): int =
   var xb = newSeq[seq[int]](nbl)  # coordinates of each box lane, none between the messages
   for e in 0..<nbl:
     if val(0, e, 0) != 0.0:
-      for d in 0..<nd: x[d] = int(val(0, e, d)) - 1001
+      var ok = true
+      for d in 0..<nd:
+        let v = val(0, e, d) - 1001.0
+        ok = ok and v >= 0.0 and v < float lo.physGeom[d]
+        if ok: x[d] = int v
+      if not ok:  # not a coordinate: an error, the lane stays empty
+        inc result
+        continue
       xb[e] = x
       for q in 0..<nfl:
         for r in 0..<18:
           if val(q, e, r) != coordVal(x, q, r): inc result
   proc shift(x: seq[int]; mu, s: int): seq[int] =
     result = x
-    result[mu] = (x[mu] + s + lo.physGeom[mu]) mod lo.physGeom[mu]
+    if x.len > 0: result[mu] = (x[mu] + s + lo.physGeom[mu]) mod lo.physGeom[mu]
   proc inReach(y: seq[int]): bool =
     ## y within one step of the local range in every split direction
     for d in 0..<nd:
@@ -499,9 +506,10 @@ proc boxCheck(lo: auto; sites: static bool): int =
         let r = (y[d] - lo.coordmin[d] + lo.physGeom[d]) mod lo.physGeom[d]
         if r > lo.localGeom[d] and r != lo.physGeom[d] - 1: return false
     true
-  proc rankOf(y: seq[int]): int = lo.rankIndex(y).rank
+  proc rankOf(y: seq[int]): int = (if y.len == 0: -1 else: lo.rankIndex(y).rank)
   proc stays(x: seq[int]; mu, s: int): bool =
     ## lanes: x+s mu of box lane x in the box, by position -1..L in split directions
+    if x.len == 0: return false
     if lo.rankGeom[mu] == 1: return true
     var p = (x[mu] - lo.coordmin[mu] + lo.physGeom[mu]) mod lo.physGeom[mu]
     if p == lo.physGeom[mu] - 1: p = -1
@@ -599,6 +607,9 @@ proc boxCheck(lo: auto; sites: static bool): int =
   var hc = newSeq[float](18*nbl)
   for s in rev:
     let e = int s.sidx
+    if xb[e].len == 0:
+      inc result
+      continue
     for r in 0..nd:
       hc[((e div V)*18 + r)*V + e mod V] = float(me + 1)*(if r == 0: 1.0 else: float(1 + xb[e][r-1]))
   let cf = dev(18*nbl)
