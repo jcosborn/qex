@@ -995,14 +995,8 @@ proc setLinks*[V: static int; T](s: StagGpu[V,T]; g: var GpuGauge[V]; sg: ptr Un
   ## links of 12 reals the signs in s.nbr are those of a unit gauge field
   ## with the phases, as newStagGpu gives, so the links of g must be SU(3).
   let n = g.n
-  let u = g.u
-  let nb = g.nb
-  let ro = g.ex[0].rofs
-  let rs = g.ex[0].rstr
-  let h0 = g.ex[0].rbuf
-  let h1 = g.ex[1].rbuf
-  let h2 = g.ex[2].rbuf
-  let h3 = g.ex[3].rbuf
+  let b = g.box
+  let h = g.halos
   let nl = s.nl
   let ne = s.ne
   let fn = s.nbr
@@ -1025,18 +1019,20 @@ proc setLinks*[V: static int; T](s: StagGpu[V,T]; g: var GpuGauge[V]; sg: ptr Un
       for e in 0..<nl: d[o + e*st] = T(sc*m[e])
   const L = siteLanes(V)
   forLinks(g, mu, si):
-    for l in 0..<L:  # the lanes of site si
+    let sj = b.nbrBck(mu, si)  # x-mu
+    let hv = h[mu]  # lane k < n at lo18(V, k) of hv.f, lane k >= n at lo18(V, k-n) of hv.h
+    let hf = cast[ptr UncheckedArray[float]](hv.f)
+    let hh = cast[ptr UncheckedArray[float]](hv.h)
+    for l in 0..<L:  # the lanes of si and of sj
       let k = L*si[] + l
+      let kb = L*sj[] + l
       let ol = nl*mu*n + uo(V, k, nl)
       var x {.noInit.}: array[18, float]
-      mload(x, u, 18*mu*n + lo18(V, k), V)
+      mload(x, hf, lo18(V, k), V)
       let sf = sg[mu*n + k]
       put(lf, ol, V, x, sf, nl)
-      case mu
-      of 0: link(x, 0, int nb[nbB(0)*n + k])
-      of 1: link(x, 1, int nb[nbB(1)*n + k])
-      of 2: link(x, 2, int nb[nbB(2)*n + k])
-      else: link(x, 3, int nb[nbB(3)*n + k])
+      if kb < n: mload(x, hf, lo18(V, kb), V)
+      else: mload(x, hh, lo18(V, kb - n), V)
       let sb = sg[(4+mu)*n + k]
       if lb != nil:
         put(lb, ol, V, x, sb, nl)
