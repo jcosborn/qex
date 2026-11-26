@@ -37,24 +37,6 @@ template `[]`*[V:static int, T](x: GpuFields[V,T]; q: int): GpuField[V,T] =
   GpuField[V,T](d: GpuFieldData[V,T](n: x.f.d.n, ne: x.f.d.ne,
     p: cast[ptr UncheckedArray[T]](cast[int](x.f.d.p) + q*x.st*sizeof(T))))
 
-type
-  GpuRead*[X] = object
-    ## A view for reading, rd(x): its sites are values.  Lanes: a site is
-    ## assigned whole to a value before it is used, so that a device loads it
-    ## in one batch; whole SIMD sites: the site in place.  Kernels write
-    ## through x itself.
-    x*: X
-template rd*(v: untyped): untyped = GpuRead[typeof(v)](x: v)
-template `[]`*[X](r: GpuRead[X]; q: int): untyped =
-  ## field or direction q of fields of one allocation, for reading
-  rd(r.x[q])
-template `[]`*[X; L:static int](r: GpuRead[X]; e: SiteV[L]): untyped =
-  when X.V == L and not backendIsGpu: r.x[e]
-  else:
-    block:
-      var gpuRdT {.noInit.}: evalType(r.x[e])
-      gpuRdT := r.x[e]
-      gpuRdT
 proc gpuFlagsExcl*(x: Field, f: set[gmFlags]) =
   gpuMemFlagsExcl(addr x[0], f)
 proc gpuFlagsIncl*(x: Field, f: set[gmFlags]) =
@@ -93,6 +75,28 @@ template `{}`*(x: GpuField; i: int): untyped =
   ## store to it loads and stores the whole vector: a kernel that writes
   ## lanes gives the lanes of an outer site to one thread.
   x[SiteV[1](i)]
+
+# After the accessors of GpuField: a kernel of a generic proc expands r.x[e]
+# where the program instantiates it, and finds there only the [] declared
+# before these templates and those the program imports.
+type
+  GpuRead*[X] = object
+    ## A view for reading, rd(x): its sites are values.  Lanes: a site is
+    ## assigned whole to a value before it is used, so that a device loads it
+    ## in one batch; whole SIMD sites: the site in place.  Kernels write
+    ## through x itself.
+    x*: X
+template rd*(v: untyped): untyped = GpuRead[typeof(v)](x: v)
+template `[]`*[X](r: GpuRead[X]; q: int): untyped =
+  ## field or direction q of fields of one allocation, for reading
+  rd(r.x[q])
+template `[]`*[X; L:static int](r: GpuRead[X]; e: SiteV[L]): untyped =
+  when X.V == L and not backendIsGpu: r.x[e]
+  else:
+    block:
+      var gpuRdT {.noInit.}: evalType(r.x[e])
+      gpuRdT := r.x[e]
+      gpuRdT
 
 # In a kernel each thread owns a fixed share of the sites of a field, and the
 # loops over the field and over its subsets visit only those sites, so a
