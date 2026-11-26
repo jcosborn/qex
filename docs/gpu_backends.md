@@ -427,7 +427,7 @@ wrapper settings use OpenMPI; MPICH uses `MPICH_CC` and `MPICH_CXX`.
   cflagsspeed:"-O3 -march=native" cppflagsspeed:"-O3 -march=native" \
   cppflagsalways:"-g -x cuda --cuda-gpu-arch=$GPU_ARCH --cuda-path=$CUDA_HOME -Xarch_device -mllvm=-disable-machine-sink" \
   ldppflags:"-g -L$CUDA_HOME/lib64 -Wl,-rpath,$CUDA_HOME/lib64 -lcudart -ldl" \
-  simd:"SSE,AVX,AVX512" vlen:8 nimargs:'@["-d:Backend=CUDA"]'
+  env:"STATIC_UNROLL=1" simd:"SSE,AVX,AVX512" vlen:8 nimargs:'@["-d:Backend=CUDA"]'
 ```
 
 `backend/cuda/nimbase.h` supplies `QEX_HD` and `qexFor`. The device flag
@@ -435,6 +435,27 @@ wrapper settings use OpenMPI; MPICH uses `MPICH_CC` and `MPICH_CXX`.
 `qexFor`: together they keep batched-hop arithmetic near its loads and
 limit register spills. To link where the NVIDIA driver is unavailable,
 add `-L$CUDA_HOME/lib64/stubs`; the driver is required at runtime.
+
+`STATIC_UNROLL=1` makes Nim unroll QEX's matrix loops (`forO`). Without
+it clang keeps those loops as loops in field code, with the matrix
+temporaries on the stack: 288 to 1008 B per thread in the field kernels of
+`befield2`. nvcc unrolls them by itself. Time of the field kernels of
+`befield2` over the time of their array kernels at 32^4 on H100:
+
+| Kernel | clang | clang, `STATIC_UNROLL=1` | nvcc |
+|---|---|---|---|
+| products of links | 2.41 to 3.38 | 1.00 to 1.02 | 1.00 to 1.02 |
+| `expAH` against the polynomial of the array kernel | 3.92 | 1.14 | 1.00 |
+| `projectTAH` | 1.15 to 1.55 | 0.61 to 0.85 | 0.69 to 0.71 |
+
+The kernels written on arrays, those of the staggered solver, have the
+same machine code with and without the setting. With `STATIC_UNROLL=1` the
+build raises the iteration limit of Nim's VM from 10^7 to 10^9, which
+`inlineProcs` needs for the copies of large kernels ("interpretation
+requires too many iterations" below it). The setting unrolls host code
+too: on a GB300 node (Grace host, clang 23) the Nim phase of `tongpu` took
+175 s against 28 s, and the build of `tsu3` 444 s against 58 s, most of it
+the C++ compile of unrolled host code.
 
 ### CUDA with nvcc
 
@@ -459,6 +480,24 @@ Use a host compiler supported by the CUDA toolkit.
 `CPATH` supplies headers to the host compiler and nvcc's preprocessor;
 the MPI wrapper performs the link.
 
+### GB300 and GH200
+
+On the nodes with GB300 and GH200 (Grace hosts) take `simd:""` and
+`vlen:8`. The lanes of a site then lie innermost, as on PVC, and a kernel
+with one lane per thread loads neighboring lanes. With one lane per site
+(`vlen:1`) a thread of a field kernel reads the 144 contiguous bytes of a
+link, where an array kernel reads one real. The field statements over all
+links (the link copy, zeroing, the momentum step `p -= f`) took 2.2 to 4.6
+times the array kernels on GH200 that way, and about 2 times on GB300.
+
+On GH200 a trajectory of `staghmcgpu_sh` at 24^4 in double precision took
+0.791 s with `vlen:8` and 1.014 s with `vlen:1`; an update of
+`eightFlavorSMGgpu` at 16^3 x 32 took 2.265 and 2.874 s. On GB300 the FP64
+rate limits the kernels with products, and the same runs took 3.665 and
+3.673 s, 6.985 and 7.062 s. `vlen:16` gives the device times of `vlen:8`
+on GB300. The host setup of `staghmcgpu_sh` took 1.12 s with `simd:""` and
+8 lanes and 1.36 s with one lane on GB300.
+
 ### HIP, AMD MI300X / MI300A
 
 Use MPI wrappers for amdclang/amdclang++ and a ROCm environment:
@@ -471,13 +510,15 @@ Use MPI wrappers for amdclang/amdclang++ and a ROCm environment:
   cflagsspeed:"-O3 -march=native" cppflagsspeed:"-O3 -march=native" \
   cppflagsalways:"-g -x hip --offload-arch=gfx942" \
   ldppflags:"-g -ldl --hip-link --offload-arch=gfx942" \
-  env:"STATIC_UNROLL=1" simd:"SSE,AVX,AVX512" vlen:8 \
-  nimargs:'@["-d:Backend=HIP","--maxLoopIterationsVM:1000000000"]'
+  env:"STATIC_UNROLL=1" simd:"SSE,AVX,AVX512" vlen:8 nimargs:'@["-d:Backend=HIP"]'
 ```
 
-`gfx942` covers both MI300X and MI300A. With `STATIC_UNROLL=1`, the
-`inlineProcs` expansion of the `onGpu` kernels (`behalo1`, `halogpu`,
-`bedslash1`) needs more than the default 10^7 VM loop iterations.
+`gfx942` covers both MI300X and MI300A. With `STATIC_UNROLL=1` the build
+raises the VM loop limit of Nim for `inlineProcs`, as with clang.
+`STATIC_UNROLL=1` unrolls the loops written with `forO`. amdclang keeps a
+loop of QEX's maths written as `for i in 0..<n` rolled over a copy of the
+matrix in private memory: write loops over matrix indices with `forO`, as
+`trace`, `norm2` and `inorm2` of `maths/matrixConcept` are.
 `backend/hip/nimbase.h` supplies `QEX_HD`, `qexFor` and the HIP
 declarations. Generate C++ for all modules with `ccdef:cpp` so host/device
 declarations have compatible linkage.
@@ -503,6 +544,7 @@ volumes may need a larger host OpenMP stack, such as `OMP_STACKSIZE=256M`.
 | `backend/examples/bestagm` | Complete `M` solves; `-masses`, `-nb`, `-full`, `-mixed`, `-r2req`, `-r2in` |
 | `backend/examples/bestagres` | Recursive and recomputed residuals, iteration counts and source/statistics checks |
 | `backend/examples/berng`, `bernt` | RNG output and kernel throughput |
+| `backend/examples/begauge`, `behyp` | Gauge kernels, RNG fills and HYP of the library against frozen copies of their array kernels, timed in turn, with check lines |
 | `examples/staghmcgpu_sh` | Staggered HMC with GPU smearing and force evaluation |
 | `prod/lsd/eightFlavorSMGgpu` | GPU eight-flavor production application |
 
@@ -510,6 +552,33 @@ Build `bestagm` with `-d:cpuOnly` for the production CPU variant. Compiling with
 `-d:stagWorkCount` enables per-rank stencil-site, launch, CG-start and
 reduction counters. Reconstruction with FP64 intermediates still counts
 as FP32 stencil work when the fields and matrix-vector products are FP32.
+
+## Timing on devices
+
+Devices hold their power below a limit, and the time of a kernel follows
+the state of the device:
+
+| Device | Limit | What it does to the times of a series of calls |
+|---|---|---|
+| PVC (Sunspot), one tile | 215 W per tile | 265 to 274 W for the first 0.25 to 0.3 s of load after an idle phase: a kernel timed right after host work ran 14 to 17% faster than in a sustained run |
+| PVC, two tiles of a card | 500 W per card | both tiles busy draw 157 to 196 W each: HMC trajectories took 1.075 to 1.20 times their time on one busy tile |
+| H100 (JLSE) | 700 W | compute heavy kernels reach the cap and the clock dips to 1410 to 1650 MHz for 0.2 to 0.3 s at a time: a block of 10 calls of the HYP force at 32^4 that falls into a dip ran 6 to 9% slower |
+| MI300X (JLSE) | 750 W | the cap is reached 0.3 to 0.5 s into a load; single calls vary by up to 40%, and a mean of 10 calls of a 10 ms kernel moves by 10% |
+| MI300A (Tuolumne) | 550 W per socket, shared with the CPU cores | the first 0.1 s after host work 3.5 to 6.1% slower; in 24 to 29% of the calls a kernel takes 7 to 30% longer, in blocks of tens of calls |
+| GB300, GH200 (JLSE) | 1300 W, 900 W; the runs stayed below them | none: the first calls run as fast as all others |
+
+`backend/examples/begauge` and `behyp` therefore time the two forms of an
+operation in turn: both for `-warm` seconds, then `-reps` calls of one
+form, of the other, of the first and of the second, with no host work in
+between. Quote the mean of the second pass, with both forms in the
+sustained state; pass 1 shows whether the warm up was long enough.
+
+On H100 and MI300X take `-reps:50`. On H100 blocks of 50 calls (1.1 s)
+average over the dips: the library over the array form of identical code
+gave 1.002 to 1.004 for the HYP force at 32^4, and 1.06 to 1.09 with blocks
+of 10. On MI300X with `-reps:50` the HYP smear and force of identical code
+gave 0.991 to 0.999, the gauge force 1.051 to 1.054 with equal best calls,
+and the link update 0.71 and 1.41: compare the best calls there as well.
 
 ## Representative PVC performance
 
