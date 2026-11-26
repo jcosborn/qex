@@ -157,6 +157,11 @@ proc getNimFlags*(fo: flagsOpts): seq[string] =
     putenv ~ e
     let t = e.split("=")
     putenv(t[0],join(t[1..^1]))
+  # With QEX's loops unrolled in Nim, the kernels that inlineProcs builds for
+  # tongpu and hypGpu exceed the default 10^7 iterations of the VM; a value
+  # in nimargs comes later and wins.
+  if getEnv("STATIC_UNROLL") == "1":
+    maxLoopIterationsVM ~ 1000000000
   defargs.add nimargs
   return defargs
 
