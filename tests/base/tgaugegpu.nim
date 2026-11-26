@@ -4,7 +4,8 @@ import gauge/gaugeGpu
 import backend/accel
 
 # gauge/gaugeGpu: the action and force of plaq + adjplaq agree with actionA
-# and forceA, and the coefficients they leave out, rect and pgm, raise
+# and forceA, the plaquettes and Polyakov loops with plaq and wline of the
+# host links, and the coefficients they leave out, rect and pgm, raise
 # ValueError as there, before the force changes its momenta.
 
 qexInit()
@@ -42,13 +43,40 @@ suite "GPU gauge action":
     var f = lo.newGauge
     var z = lo.newGauge
     var fg = lo.newGauge
+    var g2 = lo.newGauge
+    g2.random r
     threads:
+      g2.projectSU
       for mu in 0..<z.len: z[mu] := 0
-    gc.forceA(g, f)
+    gc.forceA(g2, f)
     gg.upload(p, z)
+    gg.upload(gg.u, g2)  # new links, as after a link update: the force exchanges their halo
     gg.forceA(gc, p, -1.0)  # p = F
     gg.download(fg, p)
     check rel(fg, f) <= 1e-26
+    gg.upload(gg.u, g)
+
+  test "plaqs and ploop":
+    # plaqs: the planes with mu < 3 and with mu = 3, as MEASplaq of
+    # staghmc_sh; ploop: the Polyakov loop of each direction, as wline
+    let pl = g.plaq
+    let ps = 2.0*(pl[0] + pl[1] + pl[2])
+    let pt = 2.0*(pl[3] + pl[4] + pl[5])
+    let q = gg.plaqs
+    check abs(q[0] - ps) <= 1e-12*abs(ps)
+    check abs(q[1] - pt) <= 1e-12*abs(pt)
+    var w = newGpuGauge(lo)
+    let t = gg.newLinks
+    let wl = gg.ploop(w, t)
+    let pg = lo.physGeom
+    for mu in 0..3:
+      var line = newSeq[int](pg[mu])
+      for k in 0..<pg[mu]: line[k] = mu + 1
+      let c = g.wline line
+      check abs(wl[mu].re - c.re) <= 1e-12
+      check abs(wl[mu].im - c.im) <= 1e-12
+    gpuFree(t)
+    w.free
 
   test "rect and pgm raise ValueError":
     var q = lo.newGauge
