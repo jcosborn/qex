@@ -386,57 +386,35 @@ proc ploop*[V: static int](g: GpuGauge[V]; w: var GpuGauge[V]; t: ptr UncheckedA
   ## the Polyakov loop of each direction mu, tr prod_k U_mu(x + k mu)/3
   ## averaged over x, as wline of the host links: w.u = W_mu, W_mu = U_mu(x)
   ## W_mu(x+mu) L_mu - 1 times from W_mu = U_mu, t scratch like g.u
-  let n = g.n
-  let uu = g.u
+  type T = gpuType(DColorMatrixV)
   let pg = g.lo.physGeom
   let l0 = pg[0]
   let l1 = pg[1]
   let l2 = pg[2]
   let l3 = pg[3]
+  let b = w.box
+  let wh = w.halos
+  let uv = GpuFields[V,T](f: gpuFieldView(g.lo, DColorMatrixV, g.u), st: g.lo.nSitesOuter)
+  let tv = GpuFields[V,T](f: gpuFieldView(g.lo, DColorMatrixV, t), st: g.lo.nSitesOuter)
   g.copy(w.u, g.u)
   for it in 1..<max(max(l0, l1), max(l2, l3)):
     w.fresh = false
-    w.update
-    let u = w.u
-    let nb = w.nb
-    let ro = w.ex[0].rofs
-    let rs = w.ex[0].rstr
-    let h0 = w.ex[0].rbuf
-    let h1 = w.ex[1].rbuf
-    let h2 = w.ex[2].rbuf
-    let h3 = w.ex[3].rbuf
-    onGpu(4*n):
-      for i in gpuRange(4*n):
-        let mu = i div n
-        let k = i - mu*n
-        let o = 18*mu*n + lo18(V, k)
-        let lm = if mu == 0: l0 elif mu == 1: l1 elif mu == 2: l2 else: l3
-        if it < lm:
-          var x {.noInit.}, y {.noInit.}, z {.noInit.}: array[18, float]
-          mload(x, uu, o, V)
-          let j = int nb[nbF(mu)*n + k]
-          case mu
-          of 0: link(y, 0, j)
-          of 1: link(y, 1, j)
-          of 2: link(y, 2, j)
-          else: link(y, 3, j)
-          mmul(z, x, y)
-          forStatic e, 0, 17: t[o + e*V] = z[e]
-        else:
-          forStatic e, 0, 17: t[o + e*V] = u[o + e*V]
+    forLinks(w, mu, e):
+      let lm = if mu == 0: l0 elif mu == 1: l1 elif mu == 2: l2 else: l3
+      if it < lm: tv[mu][e] := uv[mu][e] * wh[mu][b.nbrFwd(mu, e)]
+      else: tv[mu][e] := wh[mu][e]
     g.copy(w.u, t)
-  let u = w.u
-  var s = gpuSum(k, n, 8):
+  let s = siteRed(wh.f, e, [roSum, roSum, roSum, roSum, roSum, roSum, roSum, roSum]):
     var a {.noInit.}: array[8, float]
-    forStatic mu, 0, 3:
-      let o = 18*mu*n + lo18(V, k)
-      a[2*mu] = u[o] + u[o + 8*V] + u[o + 16*V]
-      a[2*mu+1] = u[o + V] + u[o + 9*V] + u[o + 17*V]
+    for mu in 0..3:
+      let c = trace(wh[mu][e])
+      a[2*mu] = simdSum(c.re)
+      a[2*mu+1] = simdSum(c.im)
     a
-  getDefaultComm().allReduce(addr s[0], 8)
   let f = 1.0/(3.0*float(g.lo.physVol))
   for mu in 0..3: result[mu] = (re: f*s[2*mu], im: f*s[2*mu+1])
   w.fresh = false
+
 proc forceA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs; p: ptr UncheckedArray[float]; t: float) =
   ## p -= t F for the gauge force F of plaq + adjplaq, as forceA, which also
   ## rejects rect and pgm
