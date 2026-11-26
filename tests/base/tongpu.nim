@@ -768,7 +768,7 @@ proc readViews(lo: Layout): array[2, float] =
 suite "views":
   test "products through read views of fields of one allocation":
     let d = readViews(lo)
-    when backendIsGpu: check d[0] <= 1e-28 and d[1] <= 1e-28
+    when backendIsGpu or not gpuSimd: check d[0] <= 1e-28 and d[1] <= 1e-28
     else: check d[0] == 0.0 and d[1] == 0.0
 
 qexFinalize()
