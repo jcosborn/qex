@@ -1,5 +1,6 @@
 import qex
 import backend/[accel,cpugpu]
+export accel  # norm2, redot and siteRed capture a GpuSum: its toGpu must be visible where they are instantiated
 import strutils
 
 type
