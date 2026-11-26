@@ -852,6 +852,10 @@ template planeSite(i: untyped; np: int; od, q, k: untyped) =
   let q = psR div 16
   let k = 16*int(od[psB]) + psR - q*16
 
+# Lanes on the CPU backend: a host thread takes whole groups of 16 indices,
+# 16 lanes of one field, as a lane store reads and rewrites its whole SIMD
+# vector; on a device each thread one index.
+
 template forBox*[L: static int](b: GpuBox[L]; np: int; q, e, body: untyped) =
   ## A kernel of body for the np fields q at each box site e of ord.  Lanes:
   ## one (q, lane) per thread in sub-groups of 16, the np fields of 16 lanes
@@ -864,11 +868,19 @@ template forBox*[L: static int](b: GpuBox[L]; np: int; q, e, body: untyped) =
       let fbN = b.nb
       let fbM = np*16*b.nc
       onGpu(fbM, 16):
-        for fbI in gpuRange(fbM):
-          planeSite(fbI, np, fbO, q, fbK)
-          if fbK < fbN:
-            let e = SiteV[1](fbK)
-            body
+        when backendIsGpu:
+          for fbI in gpuRange(fbM):
+            planeSite(fbI, np, fbO, q, fbK)
+            if fbK < fbN:
+              let e = SiteV[1](fbK)
+              body
+        else:
+          for fbG in gpuRange(fbM div 16):
+            for fbL in 0..<16:
+              planeSite(16*fbG + fbL, np, fbO, q, fbK)
+              if fbK < fbN:
+                let e = SiteV[1](fbK)
+                body
     else:
       let fbC = b.nc
       onGpu(fbC):
@@ -885,11 +897,19 @@ template forLocal*[L: static int](b: GpuBox[L]; np: int; q, e, body: untyped) =
       let flO = b.ord
       let flM = np*16*((flN + 15) div 16)  # the local sub-groups come first in ord
       onGpu(flM, 16):
-        for flI in gpuRange(flM):
-          planeSite(flI, np, flO, q, flK)
-          if flK < flN:
-            let e = SiteV[1](flK)
-            body
+        when backendIsGpu:
+          for flI in gpuRange(flM):
+            planeSite(flI, np, flO, q, flK)
+            if flK < flN:
+              let e = SiteV[1](flK)
+              body
+        else:
+          for flG in gpuRange(flM div 16):
+            for flL in 0..<16:
+              planeSite(16*flG + flL, np, flO, q, flK)
+              if flK < flN:
+                let e = SiteV[1](flK)
+                body
     else:
       onGpu(flN):
         for flI in gpuRange(flN):

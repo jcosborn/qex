@@ -1,5 +1,5 @@
 import testutils
-import qex, base/hyper, gauge
+import qex, base/[hyper, omp], gauge
 import gauge/gaugeGpu
 import comms/[gather, halo, halogpu]
 import backend/[accel, cgfield]
@@ -796,6 +796,47 @@ proc gaugeForce(lo: auto): array[2, float] =
   gpuFree(p)
   gg.free
 
+proc boxOwners(lo: auto): int =
+  ## forBox and forLocal of the box of lanes with np fields on 2 to 7 or
+  ## more threads: the groups of 16 lanes of a field (whole SIMD vectors)
+  ## that two threads write, and the lanes visited other than once.  Shares
+  ## of 3, 5 or 7 threads end inside groups unless the thread count divides
+  ## the groups.
+  var (b, gm, rev) = laneBox(lo)
+  let nb = b.nb
+  let n = b.n
+  let o = dev(5*nb)  # o[q nb + k]: 1 + the thread of lane k of field q
+  let c = dev(5*nb)  # c[q nb + k]: its visits
+  let nt0 = getMaxThreads()
+  for nt in 2..max(nt0, 7):
+    omp_set_num_threads(cint nt)
+    for np0 in [1, 3, 5]:
+      let np = np0  # the loop variable points into the array, the kernels need values
+      for loc in [false, true]:
+        let m = 5*nb
+        onGpu(m):
+          for i in gpuRange(m):
+            o[i] = 0.0
+            c[i] = 0.0
+        if loc:
+          forLocal(b, np, q, e):
+            o[q*nb + e[]] = float(gpuThreadNum + 1)
+            c[q*nb + e[]] += 1.0
+        else:
+          forBox(b, np, q, e):
+            o[q*nb + e[]] = float(gpuThreadNum + 1)
+            c[q*nb + e[]] += 1.0
+        let ho = host(o, m)
+        let hc = host(c, m)
+        let nk = if loc: n else: nb
+        for q in 0..<np:
+          for k in 0..<nk:
+            if hc[q*nb + k] != 1.0 or ho[q*nb + k] != ho[q*nb + 16*(k div 16)]: inc result
+  omp_set_num_threads(cint nt0)
+  gpuFree(o)
+  gpuFree(c)
+  b.free
+
 proc boxLayouts(nd: int): seq[Layout[VLEN]] =
   ## The layouts of the box tests on this rank count.  16 lanes: 4
   ## dimensions with every direction vectorized, 5 with the first not; 8
@@ -870,6 +911,10 @@ suite "the box of a rank (comms/halogpu)":
         discard siteBox(lo.makeHaloLayout(@[1, 1, 1, 1], @[0, 0, 0, 0]))
       let lo1 = newLayout(latticeFromLocalLattice(@[4, 4, 4, 4], nRanks), 1)
       check not compiles(siteBox(lo1.makeHaloLayout(@[1, 1, 1, 1], @[1, 1, 1, 1])))
+
+  test "forBox and forLocal hand a host thread whole groups of 16 lanes":
+    when backendIsCpu:
+      check boxOwners(boxLayouts(4)[0]) == 0
 
   test "GpuGauge: SIMD sites of VLEN lanes":
     const W = when VLEN == 4: 8 else: 4  # lanes other than VLEN
