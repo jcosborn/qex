@@ -14,10 +14,12 @@ import qex
 import gauge
 import comms/[gather, halo, halogpu]
 import backend/accel
-# Nim looks up names of the kernels of these generic procs in the program:
-# the toGpu of a captured GpuSum, the views of the box and their indices.
-export accel, halogpu
 import backend/cgfield except n, p  # n and p are kernel locals here (forLinks)
+# Nim looks up names of the kernels of these generic procs in the program:
+# the toGpu of a captured GpuSum, the views and read views of the box and
+# their indices.
+export accel, halogpu
+export cgfield except n, p
 import physics/qcdTypes
 import base/metaUtils
 getOptimPragmas()
@@ -255,8 +257,8 @@ proc actionA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs): float =
   requireAdjoint(c, "actionA")
   g.update
   let b = g.box
-  let h = g.halos
-  let pl = siteRed(h.f, e, [roSum, roSum]):  # sum_P Re tr P, sum_P |tr P|^2
+  let h = rd(g.halos)
+  let pl = siteRed(h.x.f, e, [roSum, roSum]):  # sum_P Re tr P, sum_P |tr P|^2
     var a, q = 0.0
     for mu in 1..3:
       for nu in 0..<mu:
@@ -277,8 +279,8 @@ proc plaqs*[V: static int](g: var GpuGauge[V]): array[2, float] =
   ## nu < mu, as the ss and st of MEASplaq in staghmc_sh
   g.update
   let b = g.box
-  let h = g.halos
-  let pl = siteRed(h.f, e, [roSum, roSum]):
+  let h = rd(g.halos)
+  let pl = siteRed(h.x.f, e, [roSum, roSum]):
     var a, q = 0.0
     for mu in 1..3:
       for nu in 0..<mu:
