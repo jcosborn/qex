@@ -697,6 +697,10 @@ proc siteBox*[V: static int](hl: HaloLayout[Layout[V]]): tuple[b: GpuBox[V]; hm:
   tic("siteBox")
   let lo = hl.lo
   checkReach(lo)
+  static: doAssert V > 1, "siteBox: one lane per site takes laneBox"
+  for d in 0..<lo.nDim:  # wider halos would put sites of reach 2 in ord and rev, which hm never fills
+    if hl.offset[d] != 1 or int(hl.outerExt[d]) != lo.outerGeom[d] + 2:
+      raise newException(ValueError, "siteBox: a HaloLayout of width 1 both ways")
   let nd = lo.nDim
   let rank = lo.myrank
   var x, w = newSeq[int32](nd)

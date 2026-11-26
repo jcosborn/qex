@@ -861,6 +861,16 @@ suite "the box of a rank (comms/halogpu)":
         expect ValueError:
           discard siteBox(hl)
 
+  test "siteBox takes a HaloLayout of width 1 and SIMD sites":
+    when backendIsCpu:
+      let lo = boxLayouts(4)[0]
+      expect ValueError:
+        discard siteBox(lo.makeHaloLayout(@[2, 1, 1, 1], @[1, 1, 1, 1]))
+      expect ValueError:
+        discard siteBox(lo.makeHaloLayout(@[1, 1, 1, 1], @[0, 0, 0, 0]))
+      let lo1 = newLayout(latticeFromLocalLattice(@[4, 4, 4, 4], nRanks), 1)
+      check not compiles(siteBox(lo1.makeHaloLayout(@[1, 1, 1, 1], @[1, 1, 1, 1])))
+
   test "GpuGauge: the halo of its box":
     for lo in boxLayouts(4):
       check gaugeHalos(lo) == 0
