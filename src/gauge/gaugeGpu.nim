@@ -190,61 +190,68 @@ proc halos*[V: static int](g: GpuGauge[V]): GpuHalos[V, gpuType(DColorMatrixV)] 
     for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](addr g.hq[mu].halo[0])
     result.nh = g.box.nb - g.box.n
 
-template forLinks*[V: static int](g: var GpuGauge[V]; mu, k: untyped; body: untyped) =
-  ## body for the link of each direction mu and site k, in kernels of
-  ## sub-groups of 16, with the halo of g.u current.  A stale halo with
-  ## sends is exchanged while the kernel over the sites with all 20
-  ## neighbors local runs; that kernel also stores the send slots, which
-  ## update does separately.
+template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: untyped) =
+  ## body for the link of each direction mu and local site e of g.box
+  ## (SiteV[siteLanes(V)]), in kernels of sub-groups of 16.  body may read
+  ## g.u at e, x+-nu and x+mu-nu, which are current where it reads them.
+  ## Lanes: a stale halo with sends is exchanged while the kernel over the
+  ## lanes with these neighbors local runs (that kernel also stores the send
+  ## slots, which update does separately); the kernel over the other lanes
+  ## follows both exchanges.  SIMD sites: the exchanges, then one kernel.
   block:
-    let n = g.n
-    let ns = if g.fresh: 0 else: g.ex[0].nsend  # send slots, the same in the 4 halos
+    const L = siteLanes(V)
+    let n = g.n div L
+    when L == 1:
+      let ns = if g.fresh: 0 else: g.ex[0].nsend  # send slots, the same in the 4 halos
+    else:
+      let ns = 0
     if ns == 0:
       g.update
       onGpu(4*n, 16):
         for i in gpuRange(4*n):
           let mu = i div n
-          let k = i - mu*n
+          let e = SiteV[L](i - mu*n)
           body
     else:
-      let u = g.u
-      let od = g.ord
-      let nin = g.nin
-      let si = g.ex[0].sidx
-      let st = g.ex[0].sstr
-      let sd0 = g.ex[0].sdst
-      let sd1 = g.ex[1].sdst
-      let sd2 = g.ex[2].sdst
-      let sd3 = g.ex[3].sdst
-      getDefaultComm().barrier  # as in update
-      let mi = max(4*nin, 1)
-      onGpu(mi, 16):
-        for i in gpuRange(mi):
-          var q = i
-          while q < 4*18*ns:  # the send slots, spread over the threads
-            let d = q div (18*ns)
-            let r = q - d*18*ns
-            let f = cast[ptr UncheckedArray[float]](addr u[18*d*n])
-            case d
-            of 0: packAt(si, sd0, st, 18, ns, V, r, f)
-            of 1: packAt(si, sd1, st, 18, ns, V, r, f)
-            of 2: packAt(si, sd2, st, 18, ns, V, r, f)
-            else: packAt(si, sd3, st, 18, ns, V, r, f)
-            q += mi
-          if i < 4*nin:
-            let mu = i div nin
-            let k = int od[i - mu*nin]
+      when L == 1:
+        let u = g.u
+        let od = g.ord
+        let nin = g.nin
+        let si = g.ex[0].sidx
+        let st = g.ex[0].sstr
+        let sd0 = g.ex[0].sdst
+        let sd1 = g.ex[1].sdst
+        let sd2 = g.ex[2].sdst
+        let sd3 = g.ex[3].sdst
+        getDefaultComm().barrier  # as in update
+        let mi = max(4*nin, 1)
+        onGpu(mi, 16):
+          for i in gpuRange(mi):
+            var q = i
+            while q < 4*18*ns:  # the send slots, spread over the threads
+              let d = q div (18*ns)
+              let r = q - d*18*ns
+              let f = cast[ptr UncheckedArray[float]](addr u[18*d*n])
+              case d
+              of 0: packAt(si, sd0, st, 18, ns, V, r, f)
+              of 1: packAt(si, sd1, st, 18, ns, V, r, f)
+              of 2: packAt(si, sd2, st, 18, ns, V, r, f)
+              else: packAt(si, sd3, st, 18, ns, V, r, f)
+              q += mi
+            if i < 4*nin:
+              let mu = i div nin
+              let e = SiteV[1](int od[i - mu*nin])
+              body
+        for d in 0..3: g.ex[d].start
+        for d in 0..3: g.ex[d].wait
+        g.boxHalo
+        let m = n - nin
+        onGpu(4*m, 16):
+          for i in gpuRange(4*m):
+            let mu = i div m
+            let e = SiteV[1](int od[nin + i - mu*m])
             body
-      for d in 0..3: g.ex[d].start
-      for d in 0..3: g.ex[d].wait
-      let m = n - nin
-      onGpu(4*m, 16):
-        for i in gpuRange(4*m):
-          let mu = i div m
-          let k = int od[nin + i - mu*m]
-          body
-      g.boxHalo  # after the kernels, which read the halo of ex only
-      g.fresh = true
+        g.fresh = true
 
 # 3x3 complex matrices as 18 reals, U_ab at 6a+2b (re) and 6a+2b+1 (im)
 
@@ -446,42 +453,45 @@ proc forceA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs; p: ptr Unc
   let h3 = g.ex[3].rbuf
   let cp = c.plaq/3.0
   let ca = 2.0*c.adjplaq/9.0
-  forLinks(g, mu, k):  # SIMD32 spills, 1.5-1.8x slower
-    var x {.noInit.}, y {.noInit.}, s {.noInit.}, q {.noInit.}, f {.noInit.}: array[18, float]
-    forStatic e, 0, 17: f[e] = 0.0
-    template plaqs(mu: static int) =
-      mload(x, u, 18*mu*n + lo18(V, k), V)
-      forStatic nu, 0, 3:
-        when nu != mu:
-          # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
-          link(y, nu, int nb[nbF(mu)*n + k])
-          mmul(s, x, y)
-          link(y, mu, int nb[nbF(nu)*n + k])
-          mmulNA(q, s, y)
-          mload(y, u, 18*nu*n + lo18(V, k), V)
-          mmulNA(s, q, y)
-          acc(s)
-          # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
-          link(y, nu, int nb[nbD(mu,nu)*n + k])
-          mmulNA(s, x, y)
-          link(y, mu, int nb[nbB(nu)*n + k])
-          mmulNA(q, s, y)
-          link(y, nu, int nb[nbB(nu)*n + k])
-          mmul(s, q, y)
-          acc(s)
-    template acc(s: untyped) =
-      ## f += conj(cp + ca tr s) s
-      let cr = cp + ca*(s[0] + s[8] + s[16])
-      let ci = -ca*(s[1] + s[9] + s[17])
-      forStatic e, 0, 8: cmac(f[2*e], f[2*e+1], cr, ci, s[2*e], s[2*e+1])
-    case mu
-    of 0: plaqs(0)
-    of 1: plaqs(1)
-    of 2: plaqs(2)
-    else: plaqs(3)
-    mtah(s, f)
-    let o = 18*mu*n + lo18(V, k)
-    forStatic e, 0, 17: p[o + e*V] -= t*s[e]
+  const L = siteLanes(V)
+  forLinks(g, mu, j):  # SIMD32 spills, 1.5-1.8x slower
+    for l in 0..<L:  # the lanes of site j
+      let k = L*j[] + l
+      var x {.noInit.}, y {.noInit.}, s {.noInit.}, q {.noInit.}, f {.noInit.}: array[18, float]
+      forStatic e, 0, 17: f[e] = 0.0
+      template plaqs(mu: static int) =
+        mload(x, u, 18*mu*n + lo18(V, k), V)
+        forStatic nu, 0, 3:
+          when nu != mu:
+            # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
+            link(y, nu, int nb[nbF(mu)*n + k])
+            mmul(s, x, y)
+            link(y, mu, int nb[nbF(nu)*n + k])
+            mmulNA(q, s, y)
+            mload(y, u, 18*nu*n + lo18(V, k), V)
+            mmulNA(s, q, y)
+            acc(s)
+            # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
+            link(y, nu, int nb[nbD(mu,nu)*n + k])
+            mmulNA(s, x, y)
+            link(y, mu, int nb[nbB(nu)*n + k])
+            mmulNA(q, s, y)
+            link(y, nu, int nb[nbB(nu)*n + k])
+            mmul(s, q, y)
+            acc(s)
+      template acc(s: untyped) =
+        ## f += conj(cp + ca tr s) s
+        let cr = cp + ca*(s[0] + s[8] + s[16])
+        let ci = -ca*(s[1] + s[9] + s[17])
+        forStatic e, 0, 8: cmac(f[2*e], f[2*e+1], cr, ci, s[2*e], s[2*e+1])
+      case mu
+      of 0: plaqs(0)
+      of 1: plaqs(1)
+      of 2: plaqs(2)
+      else: plaqs(3)
+      mtah(s, f)
+      let o = 18*mu*n + lo18(V, k)
+      forStatic e, 0, 17: p[o + e*V] -= t*s[e]
   toc("done")
 
 proc expUpdate*[V: static int](g: var GpuGauge[V]; p: ptr UncheckedArray[float]; t: float) =

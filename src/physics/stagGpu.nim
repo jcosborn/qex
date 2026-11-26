@@ -31,6 +31,7 @@ import qex
 import physics/qcdTypes
 import solvers/solverBase
 import backend/accel
+from backend/cgfield import siteLanes
 import comms/[halo, halogpu]
 import gauge/gaugeGpu
 import base/metaUtils
@@ -1022,30 +1023,33 @@ proc setLinks*[V: static int; T](s: StagGpu[V,T]; g: var GpuGauge[V]; sg: ptr Un
       d[o + 13*st] = T(sc*di)
     else:
       for e in 0..<nl: d[o + e*st] = T(sc*m[e])
-  forLinks(g, mu, k):
-    let ol = nl*mu*n + uo(V, k, nl)
-    var x {.noInit.}: array[18, float]
-    mload(x, u, 18*mu*n + lo18(V, k), V)
-    let sf = sg[mu*n + k]
-    put(lf, ol, V, x, sf, nl)
-    case mu
-    of 0: link(x, 0, int nb[nbB(0)*n + k])
-    of 1: link(x, 1, int nb[nbB(1)*n + k])
-    of 2: link(x, 2, int nb[nbB(2)*n + k])
-    else: link(x, 3, int nb[nbB(3)*n + k])
-    let sb = sg[(4+mu)*n + k]
-    if lb != nil:
-      put(lb, ol, V, x, sb, nl)
-    else:
-      when backendIsCpu:  # every lane of a halo site, as newStagGpu
-        let eo = int(nbo[(4+mu)*no + k div V]) div V
-        let j = if eo >= no: V*eo + k mod V else: 0
+  const L = siteLanes(V)
+  forLinks(g, mu, si):
+    for l in 0..<L:  # the lanes of site si
+      let k = L*si[] + l
+      let ol = nl*mu*n + uo(V, k, nl)
+      var x {.noInit.}: array[18, float]
+      mload(x, u, 18*mu*n + lo18(V, k), V)
+      let sf = sg[mu*n + k]
+      put(lf, ol, V, x, sf, nl)
+      case mu
+      of 0: link(x, 0, int nb[nbB(0)*n + k])
+      of 1: link(x, 1, int nb[nbB(1)*n + k])
+      of 2: link(x, 2, int nb[nbB(2)*n + k])
+      else: link(x, 3, int nb[nbB(3)*n + k])
+      let sb = sg[(4+mu)*n + k]
+      if lb != nil:
+        put(lb, ol, V, x, sb, nl)
       else:
-        let jj = int fn[(4+mu)*n + k]
-        let j = if jj < 0 and nl == 12: -1-jj else: jj
-      if j >= n:
-        if k < ne: put(lh0, lhAt(V, j-n, nl), lhSt(V, nr0), x, sb, nl)
-        else: put(lh1, lhAt(V, j-n, nl), lhSt(V, nr1), x, sb, nl)
+        when backendIsCpu:  # every lane of a halo site, as newStagGpu
+          let eo = int(nbo[(4+mu)*no + k div V]) div V
+          let j = if eo >= no: V*eo + k mod V else: 0
+        else:
+          let jj = int fn[(4+mu)*n + k]
+          let j = if jj < 0 and nl == 12: -1-jj else: jj
+        if j >= n:
+          if k < ne: put(lh0, lhAt(V, j-n, nl), lhSt(V, nr0), x, sb, nl)
+          else: put(lh1, lhAt(V, j-n, nl), lhSt(V, nr1), x, sb, nl)
 
 proc norm2*[V: static int; T](s: StagGpu[V,T]; x: ptr UncheckedArray[T]): float =
   ## global |x|^2 over all sites
