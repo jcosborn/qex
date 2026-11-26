@@ -10,11 +10,13 @@
 ## whose halo holds the thin links after update.  Levels 1 and 2 are
 ## computed on the box sites of ord, then fill gives the box sites that copy
 ## a site or hold one computed elsewhere their values; level 3 on the local
-## sites.  As in hypsmear2, a box site computes a level only where all its
-## staples lie in the box, which covers every value the local level 3
-## reads.  The force runs the chain rule back through the levels as force of
-## hypsmear2 and ends with one reverse exchange adding the force on the halo
-## sites to their owners.
+## sites.  A box site computes level 1 only where all its staples lie in the
+## box, and level 2 where x+mu does, from those of its staples that lie in
+## the box: at the edge of the box level 2 holds partial sums, which the
+## local level 3 never reads and the force gives zero chains.  The force runs
+## the chain rule back through the levels as force of hypsmear2 and ends
+## with one reverse exchange adding the force on the halo sites to their
+## owners.
 ##
 ## Box fields are [f][nb] in one allocation (GpuFields), the pairs mu != nu
 ## at f = ix(mu, nu).  The staple sums read their operand sites whole

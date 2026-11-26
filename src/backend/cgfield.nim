@@ -76,9 +76,11 @@ template `{}`*(x: GpuField; i: int): untyped =
   ## lanes gives the lanes of an outer site to one thread.
   x[SiteV[1](i)]
 
-# After the accessors of GpuField: a kernel of a generic proc expands r.x[e]
-# where the program instantiates it, and finds there only the [] declared
-# before these templates and those the program imports.
+# After the [] of GpuFields and GpuField: a kernel of a generic proc expands
+# r.x[e] where the program instantiates it, and finds there only the []
+# declared before these templates and those the program imports.  rd of a
+# GpuSubField or a GpuFieldExpr (their [] follow below) or of a view of
+# comms/halogpu needs the module of that [] in the program.
 type
   GpuRead*[X] = object
     ## A view for reading, rd(x): its sites are values.  Lanes: a site is
