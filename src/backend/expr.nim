@@ -261,7 +261,8 @@ proc kernelCap*(body0: NimNode; n: NimNode = nil): KernelCap =
         elif supportsCopyMem(typeof(h)):
           let g {.used.} = h
         else:
-          {.error: "kernel variable '" & astToStr(h) & "' of type " & $typeof(h) & " has no toGpu and is not plain data".}
+          {.error: "kernel variable '" & astToStr(h) & "' of type " & $typeof(h) & " has no toGpu and is not plain data" &
+            " (in a generic proc Nim looks for toGpu only where the proc is instantiated: the module of the proc exports the module that defines it, backend/accel for GpuSum, backend/cgfield for Field)".}
   template pre(h, g, a: untyped) =
     when declared(h): value(h, g, a)
   template shadow(l, g, a: untyped) =
