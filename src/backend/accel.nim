@@ -315,11 +315,12 @@ proc sumFixed*(r: var openArray[float]; a, w, h: ptr UncheckedArray[float]; m, n
   ## n: each level adds the values t, t+T, ..., T = ceil(n/16), in thread t,
   ## until at most sumHost values remain, which the host adds.  Where bit c
   ## of mx is set (redMask), r[c] is the maximum, which each group starts
-  ## from its first value: n > 0.  w holds m*(n div 15 + 16) reals, the
-  ## pinned h m*sumHost.  The levels and the copy to h queue after the
-  ## kernels already submitted; one wait covers all.
+  ## from its first value; with n = 0 the program stops.  w holds
+  ## m*(n div 15 + 16) reals, the pinned h m*sumHost.  The levels and the
+  ## copy to h queue after the kernels already submitted; one wait covers
+  ## all.
   sumOutside "sumFixed"
-  if n == 0 and mx != 0: qexError "sumFixed: a maximum of no values"
+  if n == 0 and mx != 0: qexFatal "sumFixed: a maximum of no values (siteRed: no sites of the view on this rank)"
   var src = a
   var cnt = n
   var o = 0  # a local named off would meet system.off of the push pragmas of threadBarrier
@@ -653,8 +654,8 @@ when backendIsGpu:
       gs.p[int(gpuThreadNum)] = float(gpuSumV)
 
   proc value*[T](x: GpuSum[T]): T =
-    ## the reduction of the last kernel; waits for it.  A maximum needs a
-    ## kernel of one thread at least.
+    ## the reduction of the last kernel; waits for it.  A maximum of a
+    ## kernel without threads stops the program (sumFixed).
     if not x.valid:
       const m = sumLen(T)
       var r: array[m, float]

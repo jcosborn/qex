@@ -222,8 +222,9 @@ template siteRed*[N: static int](x: GpuField|GpuSubField; e: untyped; ops: array
   ## the values of site e (sums or maxima over its lanes), and the result
   ## combines them over the sites of x and the ranks, component c with
   ## ops[c].  Sums in an order fixed by the thread count (GpuSum), one lane
-  ## per device thread.  A maximum needs sites of x on every rank.  Body may
-  ## also write site e of fields, as the statements of a kernel do.
+  ## per device thread.  A maximum needs sites of x on every rank: a rank
+  ## without them stops the program.  Body may also write site e of fields,
+  ## as the statements of a kernel do.
   block:
     let gpuX = x
     let gpuL = lanes(gpuX)

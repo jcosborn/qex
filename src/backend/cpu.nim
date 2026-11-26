@@ -174,7 +174,8 @@ proc reduce*[T](gs: ptr GpuSum[T], x: T; has = true) =
 
 proc value*[T](x: GpuSum[T]): T =
   ## the reduction of the last kernel over the threads that handed a value,
-  ## from the first one on; a maximum needs one value at least
+  ## from the first one on; a maximum of no values stops the program on this
+  ## rank (qexFatal: qexError would wait for the other ranks at a barrier)
   var has = false  # result holds a value
   for t in 0..<x.v.len:
     if x.has[t]:
@@ -188,4 +189,4 @@ proc value*[T](x: GpuSum[T]): T =
           if (x.mx and 1) == 0: result += x.v[t]
           else: result = max(result, x.v[t])
       has = true
-  if not has and x.mx != 0: qexError "GpuSum: a maximum of no values"
+  if not has and x.mx != 0: qexFatal "GpuSum: a maximum of no values (siteRed: no sites of the view on this rank)"
