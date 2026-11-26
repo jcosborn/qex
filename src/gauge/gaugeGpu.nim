@@ -216,7 +216,7 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
         g.fresh = true
 
 # 3x3 complex matrices as 18 reals, U_ab at 6a+2b (re) and 6a+2b+1 (im), for
-# the array kernels of hypGpu, physics/stagGpu and hmc/hmcActionGpu
+# the array kernels of physics/stagGpu and for backend/examples/befield2
 
 proc mload*(m: var array[18, float]; u: ptr UncheckedArray[float]; o, st: int) {.gpuInline.} =
   forStatic i, 0, 17: m[i] = u[o + i*st]
