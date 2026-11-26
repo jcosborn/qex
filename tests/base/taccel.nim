@@ -460,6 +460,7 @@ proc boxCheck(lo: auto; sites: static bool): int =
     var hq: array[nfl, Halo[typeof(lo), RawField[V,ST], ST]]
     for q in 0..<nfl:
       hq[q] = makeHalo(hl, RawField[V,ST](p: cast[ptr UncheckedArray[ST]](addr u[18*q*n])), ST)
+      GC_ref(hq[q])  # hv reads its halo storage through a raw pointer until the end
       hq[q].update(hm, c)
       hv.h[q] = cast[ptr UncheckedArray[GT]](addr hq[q].halo[0])
     hv.nh = hl.nExt - hl.nOut
@@ -683,7 +684,9 @@ proc boxCheck(lo: auto; sites: static bool): int =
           if h2[o + r*V] != (if stays(xb[e], q, 1): coordVal(y, q, r) else: 0.0): inc result
           if e < n and q < 2 and h3[ol + r*V] != coordVal(shift(xb[e], q, -1), q, r): inc result
   c.barrier  # the peers read the halos
-  when not sites:
+  when sites:
+    for q in 0..<nfl: GC_unref(hq[q])
+  else:
     for q in 0..<nfl: ex[q].free
   gpuFree(lf)
   gpuFree(cf)
