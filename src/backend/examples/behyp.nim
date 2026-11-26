@@ -16,7 +16,7 @@
 ## Check lines come first: the library against the array kernels, and both
 ## against smear and force of gauge/hypsmear2 (with contractProjectTAH),
 ## each ending in PASS or FAIL against its tolerance; the last line counts
-## them.
+## them, and a FAIL makes the exit status 1.
 ##
 ## Then the times [ms per call] (backend/examples/benchTurns): each row
 ## runs its two forms in turn for -warm seconds, then times -reps calls of
@@ -192,4 +192,4 @@ if "smear" in parts: smearPart()
 if "force" in parts: forcePart()
 if "reunit" in parts: reunitPart()
 tu.finish
-qexFinalize()
+qexExit(if tu.fail > 0: 1 else: 0)

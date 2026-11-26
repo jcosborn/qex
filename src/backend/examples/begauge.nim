@@ -15,7 +15,8 @@
 ## Check lines come first: the library against the array kernels, and both
 ## against actionA and forceA of gauge/gaugeAction; then the RNG fills, whose
 ## generators must also end in the same state (0 sites differ).  Each line
-## ends in PASS or FAIL against its tolerance; the last line counts them.
+## ends in PASS or FAIL against its tolerance; the last line counts them,
+## and a FAIL makes the exit status 1.
 ##
 ## Then the times [ms per call] (backend/examples/benchTurns): each row
 ## runs its two forms in turn for -warm seconds, then times -reps calls of
@@ -197,4 +198,4 @@ proc rngPart() =
 if "gauge" in parts: gaugePart()
 if "rng" in parts: rngPart()
 tu.finish
-qexFinalize()
+qexExit(if tu.fail > 0: 1 else: 0)

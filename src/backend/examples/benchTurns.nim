@@ -15,7 +15,7 @@ type Turns* = object
   reps*: int  # timed calls of a form in a pass
   warm*: float  # seconds of the two forms in turn before pass 1
   ratios: seq[tuple[row: string, r: array[4, float]]]  # b/a: best and mean of pass 1, of pass 2
-  pass, fail: int
+  pass*, fail*: int  # check lines that passed and failed
 
 proc secs(t0, t1: MonoTime): float = 1e-9*float(inNanoseconds(t1 - t0))
 proc mean(t: seq[float]): float = sum(t)/float(t.len)
