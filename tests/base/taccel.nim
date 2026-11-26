@@ -871,6 +871,13 @@ suite "the box of a rank (comms/halogpu)":
       let lo1 = newLayout(latticeFromLocalLattice(@[4, 4, 4, 4], nRanks), 1)
       check not compiles(siteBox(lo1.makeHaloLayout(@[1, 1, 1, 1], @[1, 1, 1, 1])))
 
+  test "GpuGauge: SIMD sites of VLEN lanes":
+    const W = when VLEN == 4: 8 else: 4  # lanes other than VLEN
+    when siteLanes(W) > 1:
+      let lo4 = newLayout(latticeFromLocalLattice(@[4, 4, 4, 4], nRanks), W)
+      check not compiles(newGpuGauge(lo4))
+      check compiles(newGpuGauge(boxLayouts(4)[0]))
+
   test "GpuGauge: the halo of its box":
     for lo in boxLayouts(4):
       check gaugeHalos(lo) == 0

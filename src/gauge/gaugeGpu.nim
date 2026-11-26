@@ -44,6 +44,10 @@ template nbB*(mu: untyped): untyped = 4 + mu
 template nbD*(mu, nu: untyped): untyped = 8 + 3*mu + (if nu < mu: nu else: nu-1)  # x+mu-nu
 
 proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
+  ## The links of lo on the device with the tables of the kernels and the
+  ## box of reach 1.  With whole SIMD sites V is VLEN (the halos hold
+  ## DColorMatrixV).  The box raises ValueError for a local extent 1 in a
+  ## direction split over 2 ranks, where it would hold a site twice.
   tic("newGpuGauge")
   let nd = lo.nDim
   let no = lo.nSitesOuter
@@ -100,6 +104,7 @@ proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
     let (b, gm, rev) = laneBox(lo)
     for mu in 0..<nd: result.hx[mu] = newGpuHaloEx[float](gm, 18, n, V, c, blocks = true)
   else:
+    static: doAssert V == VLEN, "newGpuGauge: whole SIMD sites of VLEN lanes"
     let (b, bm, rev) = siteBox(hl)
     result.hm = bm
     for mu in 0..<nd:
