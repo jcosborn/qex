@@ -569,6 +569,20 @@ proc reds(lo: Layout): array[4, float] =
     threadSingle: h = [s2, s4, mx]
   for i in 0..2: result[i] = abs(k[i] - h[i])/h[i]
 
+proc redFewHost(a: auto): array[2, float] =
+  ## the largest and the sum of -|a|^2 over the first 3 outer sites and the
+  ## ranks, on the host: SIMD code outside of the proc that launches the
+  ## kernel, which icx (OpenMP offload) compiles for the device as well
+  var mx = simdMax(-norm2(a[0]))
+  var sm = 0.0
+  for i in 0..<3:
+    let q = -norm2(a[i])
+    mx = max(mx, simdMax(q))
+    sm += simdSum(q)
+  getDefaultComm().allReduceMax(mx)
+  getDefaultComm().allReduce(sm)
+  [mx, sm]
+
 proc redFew(lo: Layout): array[2, float] =
   ## the largest and the sum of -|a|^2 over the first 3 outer sites of a
   ## field view and the ranks (siteRed), fewer sites than host threads,
@@ -582,15 +596,8 @@ proc redFew(lo: Layout): array[2, float] =
   let k = siteRed(s, e, [roMax, roSum]):
     let q = -norm2(x[e])
     [simdMax(q), simdSum(q)]
-  var mx = simdMax(-norm2(a[0]))
-  var sm = 0.0
-  for i in 0..<3:
-    let q = -norm2(a[i])
-    mx = max(mx, simdMax(q))
-    sm += simdSum(q)
-  getDefaultComm().allReduceMax(mx)
-  getDefaultComm().allReduce(sm)
-  [abs(k[0] - mx)/abs(mx), abs(k[1] - sm)/abs(sm)]
+  let h = redFewHost(a)
+  [abs(k[0] - h[0])/abs(h[0]), abs(k[1] - h[1])/abs(h[1])]
 
 proc norm2S(lo: Layout): float =
   ## |a|^2 of a single precision field view against threads code: the
