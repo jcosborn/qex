@@ -634,6 +634,21 @@ proc redEmpty(lo: Layout): array[5, float] =
     [q, q, q, q]
   [k[0], k[1], k[2], k[3], s.norm2]
 
+proc redPart(n, m: int): GpuSum[float] =
+  ## the largest of -(i + 1) over i < m from a kernel of n > m threads,
+  ## m also below the host threads; the threads without an index hand no
+  ## value
+  result = newGpuRed[float](n, [roMax])
+  let gs = result
+  onGpu(n):
+    var r = 0.0
+    var has = false
+    for i in gpuRange(m):
+      let v = -float(i + 1)
+      if not has or v > r: r = v
+      has = true
+    gs.reduce(r, has)
+
 suite "reductions":
   test "sums and a maximum over the sites of a field view":
     let d = reds(lo)
@@ -652,6 +667,14 @@ suite "reductions":
 
   test "sums over a subset without sites":
     check redEmpty(lo) == [0.0, 0.0, 0.0, 0.0, 0.0]
+
+  test "a maximum of a kernel whose threads partly have no index":
+    # the CPU backend skips the host threads without a value; a device
+    # combines every thread, and its value would stop the program
+    let gs = redPart(64, 3)
+    when backendIsGpu: check gs.missing
+    else: check gs.value == -1.0
+    gs.free
 
 proc projections(lo: Layout): array[3, float] =
   ## |a - b|^2/|b|^2 of projectU, projectUderiv(r, u, x, c) and

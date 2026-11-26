@@ -601,13 +601,15 @@ when backendIsGpu:
       n: int  # threads it has room for
       mx*: int  # bit c: component c is a maximum (redMask)
       nt: int  # threads of the last kernel
-      p: ptr UncheckedArray[float]  # device: [m][nt] values, then the workspace of sumFixed
-      h: ptr UncheckedArray[float]  # pinned host block of sumFixed
+      p: ptr UncheckedArray[float]  # device: [m][nt] values, then the workspace of sumFixed, then f
+      f: ptr UncheckedArray[float]  # device: not 0 once a thread handed no value to a maximum
+      h: ptr UncheckedArray[float]  # pinned host block of sumFixed, then a copy of f
       val: T
       valid: bool
     GpuSumView*[T] = object
       ## a GpuSum in a kernel
-      p*: ptr UncheckedArray[float]
+      p*, f*: ptr UncheckedArray[float]
+      mx*: int
 
   template sumLen(T: typedesc): int =
     when T is array: len(T) else: 1
@@ -616,9 +618,13 @@ when backendIsGpu:
     ## for kernels of up to n threads; ops: the operation of each component
     ## of T, sums past its end
     const m = sumLen(T)
+    let nw = m*n + m*(n div 15 + 16)
     result = GpuSum[T](n: n, mx: redMask(ops))
-    result.p = cast[ptr UncheckedArray[float]](gpuMalloc((m*n + m*(n div 15 + 16))*sizeof(float)))
-    result.h = cast[ptr UncheckedArray[float]](gpuMallocHost(m*sumHost*sizeof(float)))
+    result.p = cast[ptr UncheckedArray[float]](gpuMalloc((nw + 1)*sizeof(float)))
+    result.f = cast[ptr UncheckedArray[float]](addr result.p[nw])
+    result.h = cast[ptr UncheckedArray[float]](gpuMallocHost((m*sumHost + 1)*sizeof(float)))
+    var z = 0.0
+    gpuMemCpyToGpu(result.f, addr z, sizeof(float))
 
   proc newGpuSum*[T](n: int): GpuSum[T] =
     ## every component a sum
@@ -636,36 +642,49 @@ when backendIsGpu:
       qexError "GpuSum: a kernel of ", gpuLaunchThreads, " threads, room for ", x.n
     x.nt = gpuLaunchThreads
     x.valid = false
-    GpuSumView[T](p: x.p)
+    GpuSumView[T](p: x.p, f: x.f, mx: x.mx)
   template getGpu*(x: GpuSum, g: GpuSumView): auto = g
   template fromGpu*(x: GpuSum, g: GpuSumView) = discard
   template gpuResident*[T](x: typedesc[GpuSum[T]]): bool = true
 
   template reduce*[T](gs: GpuSumView[T], x: T; has = true) =
     ## in a kernel, once in every thread: the value of the thread.  A device
-    ## counts the value of every thread, also with has = false (only the CPU
-    ## backend reads has, for a host thread without sites), so a kernel with
-    ## a maximum gives every device thread a value: one lane per thread.
+    ## combines the values of all threads: a kernel with a maximum gives
+    ## every device thread a value (siteRed: one lane per thread).  There
+    ## has = false marks the GpuSum, and value stops.  The CPU backend skips
+    ## a host thread with has = false (no sites).
     let gpuSumV = x
     when T is array:
       for c in 0..<gpuSumV.len:
         gs.p[c*int(gpuNumThreads) + int(gpuThreadNum)] = float(gpuSumV[c])
     else:
       gs.p[int(gpuThreadNum)] = float(gpuSumV)
+    if gs.mx != 0 and not has: gs.f[0] = 1.0
 
   proc value*[T](x: GpuSum[T]): T =
-    ## the reduction of the last kernel; waits for it.  A maximum of a
-    ## kernel without threads stops the program (sumFixed).
+    ## the reduction of the last kernel; waits for it.  A maximum stops the
+    ## program for a kernel without threads (sumFixed) and for a device
+    ## thread that handed no value (missing).
     if not x.valid:
       const m = sumLen(T)
       var r: array[m, float]
+      if x.mx != 0: gpuMemCpyToCpuAsync(addr x.h[m*sumHost], x.f, sizeof(float))  # the wait of sumFixed covers it
       sumFixed(r, x.p, cast[ptr UncheckedArray[float]](addr x.p[m*x.nt]), x.h, m, x.nt, x.mx)
+      if x.mx != 0 and x.h[m*sumHost] != 0.0:
+        qexFatal "GpuSum: a maximum of a kernel in which a device thread handed no value (reduce with has = false)"
       when T is array:
         for c in 0..<m: x.val[c] = r[c]
       else:
         x.val = r[0]
       x.valid = true
     x.val
+
+  proc missing*(x: GpuSum): bool =
+    ## whether a device thread handed a maximum no value since x was made,
+    ## which stops value; waits for the kernels
+    var v = 0.0
+    gpuMemCpyToCpu(addr v, x.f, sizeof(float))
+    v != 0.0
 
 when isMainModule:
   #import qex
