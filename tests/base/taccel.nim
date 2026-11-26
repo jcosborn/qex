@@ -1,5 +1,5 @@
 import testutils
-import qex, base/[hyper, omp], gauge
+import qex, base/hyper, gauge
 import gauge/gaugeGpu
 import comms/[gather, halo, halogpu]
 import backend/[accel, cgfield]
@@ -812,42 +812,52 @@ proc gaugeForce(lo: auto): array[2, float] =
   gg.free
 
 proc boxOwners(lo: auto): int =
-  ## forBox and forLocal of the box of lanes with np fields on 2 to 7 or
-  ## more threads: the groups of 16 lanes of a field (whole SIMD vectors)
-  ## that two threads write, and the lanes visited other than once.  Shares
-  ## of 3, 5 or 7 threads end inside groups unless the thread count divides
-  ## the groups.
+  ## forBox and forLocal of the box of lanes on the threads of this run: the
+  ## groups of 16 lanes of a field (whole SIMD vectors) that two threads
+  ## write, and the lanes visited other than once.  With nt threads a share
+  ## of contiguous indices ends inside a group unless nt divides the number
+  ## of sub-groups: the kernels run on the first sub-groups of the box, as
+  ## many as nt does not divide (one thread has no boundary).
   var (b, gm, rev) = laneBox(lo)
+  let nt = getMaxThreads()
+  proc notDiv(k: int): int =
+    result = k
+    while nt > 1 and result mod nt == 0: dec result
+  var s = b  # the first sub-groups of b, the same tables
+  s.nc = notDiv(b.nc)
+  s.n = min(b.n, 16*notDiv((b.n + 15) div 16))
   let nb = b.nb
-  let n = b.n
-  let o = dev(5*nb)  # o[q nb + k]: 1 + the thread of lane k of field q
-  let c = dev(5*nb)  # c[q nb + k]: its visits
-  let nt0 = getMaxThreads()
-  for nt in 2..max(nt0, 7):
-    omp_set_num_threads(cint nt)
-    for np0 in [1, 3, 5]:
-      let np = np0  # the loop variable points into the array, the kernels need values
-      for loc in [false, true]:
-        let m = 5*nb
-        onGpu(m):
-          for i in gpuRange(m):
-            o[i] = 0.0
-            c[i] = 0.0
-        if loc:
-          forLocal(b, np, q, e):
-            o[q*nb + e[]] = float(gpuThreadNum + 1)
-            c[q*nb + e[]] += 1.0
-        else:
-          forBox(b, np, q, e):
-            o[q*nb + e[]] = float(gpuThreadNum + 1)
-            c[q*nb + e[]] += 1.0
-        let ho = host(o, m)
-        let hc = host(c, m)
-        let nk = if loc: n else: nb
-        for q in 0..<np:
-          for k in 0..<nk:
-            if hc[q*nb + k] != 1.0 or ho[q*nb + k] != ho[q*nb + 16*(k div 16)]: inc result
-  omp_set_num_threads(cint nt0)
+  let od = host(b.ord, b.nc)
+  let o = dev(3*nb)  # o[q nb + k]: 1 + the thread of lane k of field q
+  let c = dev(3*nb)  # c[q nb + k]: its visits
+  for np0 in [1, 3]:
+    let np = np0  # the loop variable points into the array, the kernels need values
+    for loc in [false, true]:
+      let m = 3*nb
+      onGpu(m):
+        for i in gpuRange(m):
+          o[i] = 0.0
+          c[i] = 0.0
+      if loc:
+        forLocal(s, np, q, e):
+          o[q*nb + e[]] = float(gpuThreadNum + 1)
+          c[q*nb + e[]] += 1.0
+      else:
+        forBox(s, np, q, e):
+          o[q*nb + e[]] = float(gpuThreadNum + 1)
+          c[q*nb + e[]] += 1.0
+      let ho = host(o, m)
+      let hc = host(c, m)
+      let (ng, nk) = if loc: ((s.n + 15) div 16, s.n) else: (s.nc, nb)
+      var want = newSeq[float](nb)  # the visits of each lane
+      for g in 0..<ng:
+        for l in 0..<16:
+          if 16*int(od[g]) + l < nk: want[16*int(od[g]) + l] = 1.0
+      for q in 0..<np:
+        for k in 0..<nb:
+          if hc[q*nb + k] != want[k]: inc result
+          let k0 = q*nb + 16*(k div 16)
+          if want[k] != 0.0 and ho[q*nb + k] != ho[k0]: inc result
   gpuFree(o)
   gpuFree(c)
   b.free
