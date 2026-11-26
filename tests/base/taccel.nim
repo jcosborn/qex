@@ -761,37 +761,93 @@ proc gaugeHalos(lo: auto): int =
   getDefaultComm().allReduce(r)
   int r
 
-proc boxLayout(nd: int): Layout[VLEN] =
-  ## 4 dimensions: split in the last (2 ranks) or the last two (4 ranks),
-  ## every direction vectorized; 5: split in the first, which is not
-  ## vectorized, and on 4 ranks the last as well
-  let ll = if nd == 4: @[8,8,8,8] else: @[2,4,4,4,4]
-  let ig = if nd == 4: @[2,2,2,2] else: @[1,2,2,2,2]
-  var rg = newSeq[int](nd)
-  for d in 0..<nd: rg[d] = 1
-  if nRanks == 2:
-    rg[if nd == 4: 3 else: 0] = 2
-  elif nRanks == 4:
-    if nd == 4:
-      rg[2] = 2
-      rg[3] = 2
-    else:
-      rg[0] = 2
-      rg[4] = 2
-  elif nRanks > 1:
-    return newLayout(latticeFromLocalLattice(ll, nRanks), VLEN)
-  var lat = ll
-  for d in 0..<nd: lat[d] *= rg[d]
-  newLayout(lat, VLEN, rg, ig)
+proc gaugeForce(lo: auto): array[2, float] =
+  ## GpuGauge's actionA and forceA against those of gaugeAction on random
+  ## links: relative differences of the action and |F - F_ref|^2/|F_ref|^2
+  var g = lo.newGauge
+  var r = lo.newRNGField(RngMilc6, 987654321)
+  g.random r
+  threads: g.projectSU
+  var gg = newGpuGauge(lo)
+  gg.upload(gg.u, g)
+  let c = GaugeActionCoeffs(plaq: 5.4, adjplaq: -1.35)
+  let a = c.actionA(g)
+  result[0] = abs(gg.actionA(c) - a)/abs(a)
+  var f = lo.newGauge
+  var z = lo.newGauge
+  var fg = lo.newGauge
+  threads:
+    for mu in 0..3: z[mu] := 0
+  c.forceA(g, f)
+  let p = gg.newLinks
+  gg.upload(p, z)
+  gg.forceA(c, p, -1.0)
+  gg.download(fg, p)
+  var d, n = 0.0
+  threads:
+    var dt, nt = 0.0
+    for mu in 0..3:
+      dt += norm2(fg[mu] - f[mu])
+      nt += f[mu].norm2
+    threadMaster:
+      d = dt
+      n = nt
+  result[1] = d/n
+  gpuFree(p)
+  gg.free
+
+proc boxLayouts(nd: int): seq[Layout[VLEN]] =
+  ## The layouts of the box tests on this rank count.  16 lanes: 4
+  ## dimensions with every direction vectorized, 5 with the first not; 8
+  ## lanes: 4 dimensions with t not vectorized.  Where a direction that is
+  ## not vectorized has an odd local extent and is split, half the ranks
+  ## have an origin of odd parity.
+  let ig = when VLEN == 16: (if nd == 4: @[2,2,2,2] else: @[1,2,2,2,2])
+           elif VLEN == 8: @[2,2,2,1]
+           else: @[]
+  template add(ll, rg: seq[int]) =
+    if ll.len == nd:
+      var lat = ll
+      for d in 0..<nd: lat[d] *= rg[d]
+      result.add newLayout(lat, VLEN, rg, ig)
+  when VLEN == 16:
+    if nRanks == 1:
+      add(@[4,4,4,4], @[1,1,1,1])
+      add(@[1,4,4,4,4], @[1,1,1,1,1])
+      add(@[3,4,4,4,4], @[1,1,1,1,1])
+    elif nRanks == 2:
+      add(@[4,4,4,4], @[2,1,1,1])
+      add(@[4,4,4,4], @[1,1,1,2])
+      add(@[3,4,4,4,4], @[2,1,1,1,1])
+      add(@[2,4,4,4,4], @[1,2,1,1,1])
+    elif nRanks == 3:
+      add(@[4,4,4,4], @[1,1,1,3])
+      add(@[1,4,4,4,4], @[3,1,1,1,1])
+    elif nRanks == 4:
+      add(@[4,4,4,4], @[2,2,1,1])
+      add(@[4,4,4,4], @[1,1,1,4])
+      add(@[3,4,4,4,4], @[2,1,1,2,1])
+      add(@[1,4,4,4,4], @[4,1,1,1,1])
+  elif VLEN == 8:
+    if nRanks == 1:
+      add(@[4,4,4,3], @[1,1,1,1])
+    elif nRanks == 2:
+      add(@[4,4,4,3], @[1,1,1,2])
+      add(@[4,4,4,2], @[1,1,1,2])
+    elif nRanks == 4:
+      add(@[4,4,4,3], @[1,1,2,2])
+      add(@[4,4,4,3], @[1,1,1,4])
+  if result.len == 0 and nd == 4:
+    result.add newLayout(latticeFromLocalLattice(@[4,4,4,8], nRanks), VLEN)
 
 suite "the box of a rank (comms/halogpu)":
   test "the box of a rank":
     for nd in [4, 5]:
-      let lo = boxLayout(nd)
-      echo "lattice ", lo.physGeom, "  ranks ", lo.rankGeom, "  lanes ", lo.innerGeom
-      check boxCheck(lo, false) == 0
-      when backendIsCpu:
-        check boxCheck(lo, true) == 0
+      for lo in boxLayouts(nd):
+        echo "lattice ", lo.physGeom, "  ranks ", lo.rankGeom, "  lanes ", lo.innerGeom, "  origin ", lo.coordmin
+        check boxCheck(lo, false) == 0
+        when backendIsCpu:
+          check boxCheck(lo, true) == 0
 
   test "a box that would hold a site twice":
     if nRanks in [2, 4]:  # local extent 1 in direction 0, split over 2 ranks
@@ -806,6 +862,13 @@ suite "the box of a rank (comms/halogpu)":
           discard siteBox(hl)
 
   test "GpuGauge: the halo of its box":
-    check gaugeHalos(boxLayout(4)) == 0
+    for lo in boxLayouts(4):
+      check gaugeHalos(lo) == 0
+
+  test "GpuGauge: action and force against gaugeAction":
+    for lo in boxLayouts(4):
+      let d = gaugeForce(lo)
+      echo "lattice ", lo.physGeom, "  ranks ", lo.rankGeom, "  action ", d[0], "  force ", d[1]
+      check d[0] <= 1e-12 and d[1] <= 1e-26
 
 qexFinalize()

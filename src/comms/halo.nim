@@ -85,6 +85,9 @@ proc makeHaloLayout*[L:Layout](lo: L, fwdOffset,bckOffset: openarray[SomeInteger
     x.lexCoord(i, outerExt)
     if x.inside(bckOffset, outerHigh):
       var y = x - bckOffset
+      # localIndex takes global coordinates, here those of lane 0 of the
+      # outer site, and puts the site in the half of the parity of their sum
+      for d in 0..<nd: y[d] += int32 lo.coordmin[d]
       let loc = lo.localIndex(y) div L.V
       lex[loc] = int32 i
       index[i] = int32 loc
