@@ -29,12 +29,14 @@ import gauge/[gaugeGpu, hypGpu, hypsmear]
 import hmc/[hmcAction, metropolis]
 import algorithms/[integrator]
 import backend/[accel, cgfield]
+import comms/halogpu
 import std/[sequtils, strformat, strutils, tables]
 
 export hmcAction
 # The kernels of generic procs resolve their names where a program instantiates
-# the procs: toGpu of the sums of siteRed (accel), the field statements (cgfield)
-export accel, cgfield
+# the procs: toGpu of the sums of siteRed (accel), the field statements
+# (cgfield), the views of the box of GpuGauge and their indices (halogpu)
+export accel, cgfield, halogpu
 
 type
   GpuActionKind* = enum gkGauge, gkFermion, gkRatio, gkPV
