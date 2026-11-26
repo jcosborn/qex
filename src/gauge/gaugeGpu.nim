@@ -442,56 +442,26 @@ proc forceA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs; p: ptr Unc
   ## rejects rect and pgm
   requireAdjoint(c, "forceA")
   tic("gauge force")
-  let n = g.n
-  let u = g.u
-  let nb = g.nb
-  let ro = g.ex[0].rofs
-  let rs = g.ex[0].rstr
-  let h0 = g.ex[0].rbuf
-  let h1 = g.ex[1].rbuf
-  let h2 = g.ex[2].rbuf
-  let h3 = g.ex[3].rbuf
+  let b = g.box
+  let h = rd(g.halos)
+  let pv = GpuFields[V, gpuType(DColorMatrixV)](f: gpuFieldView(g.lo, DColorMatrixV, p), st: g.lo.nSitesOuter)
   let cp = c.plaq/3.0
   let ca = 2.0*c.adjplaq/9.0
-  const L = siteLanes(V)
-  forLinks(g, mu, j):  # SIMD32 spills, 1.5-1.8x slower
-    for l in 0..<L:  # the lanes of site j
-      let k = L*j[] + l
-      var x {.noInit.}, y {.noInit.}, s {.noInit.}, q {.noInit.}, f {.noInit.}: array[18, float]
-      forStatic e, 0, 17: f[e] = 0.0
-      template plaqs(mu: static int) =
-        mload(x, u, 18*mu*n + lo18(V, k), V)
-        forStatic nu, 0, 3:
-          when nu != mu:
-            # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
-            link(y, nu, int nb[nbF(mu)*n + k])
-            mmul(s, x, y)
-            link(y, mu, int nb[nbF(nu)*n + k])
-            mmulNA(q, s, y)
-            mload(y, u, 18*nu*n + lo18(V, k), V)
-            mmulNA(s, q, y)
-            acc(s)
-            # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
-            link(y, nu, int nb[nbD(mu,nu)*n + k])
-            mmulNA(s, x, y)
-            link(y, mu, int nb[nbB(nu)*n + k])
-            mmulNA(q, s, y)
-            link(y, nu, int nb[nbB(nu)*n + k])
-            mmul(s, q, y)
-            acc(s)
-      template acc(s: untyped) =
-        ## f += conj(cp + ca tr s) s
-        let cr = cp + ca*(s[0] + s[8] + s[16])
-        let ci = -ca*(s[1] + s[9] + s[17])
-        forStatic e, 0, 8: cmac(f[2*e], f[2*e+1], cr, ci, s[2*e], s[2*e+1])
-      case mu
-      of 0: plaqs(0)
-      of 1: plaqs(1)
-      of 2: plaqs(2)
-      else: plaqs(3)
-      mtah(s, f)
-      let o = 18*mu*n + lo18(V, k)
-      forStatic e, 0, 17: p[o + e*V] -= t*s[e]
+  forLinks(g, mu, e):
+    var f {.noInit.}, s {.noInit.}: evalType(pv[0][e])
+    f := 0
+    let em = b.nbrFwd(mu, e)
+    for nu in 0..3:
+      if nu != mu:
+        let en = b.nbrFwd(nu, e)
+        let eb = b.nbrBck(nu, e)
+        let ec = b.nbrBck(nu, em)
+        s := h[mu][e] * h[nu][em] * h[mu][en].adj * h[nu][e].adj  # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
+        f += (cp + ca*trace(s).adj) * s
+        s := h[mu][e] * h[nu][ec].adj * h[mu][eb].adj * h[nu][eb]  # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
+        f += (cp + ca*trace(s).adj) * s
+    s.projectTAH f
+    pv[mu][e] -= t*s
   toc("done")
 
 proc expUpdate*[V: static int](g: var GpuGauge[V]; p: ptr UncheckedArray[float]; t: float) =
