@@ -17,7 +17,7 @@ import backend/accel
 # Nim looks up names of the kernels of these generic procs in the program:
 # the toGpu of a captured GpuSum, the views of the box and their indices.
 export accel, halogpu
-import backend/cgfield except n, p  # n and p are kernel locals here (link)
+import backend/cgfield except n, p  # n and p are kernel locals here (forLinks)
 import physics/qcdTypes
 import base/metaUtils
 getOptimPragmas()
@@ -27,11 +27,9 @@ type
     lo*: Layout[V]
     n*: int  # local sites
     u*: ptr UncheckedArray[float]  # [4][n div V][18][V]
-    ex*: array[4, GpuHaloEx[float]]  # halo of each direction, with the corners x+mu-nu
-    nb*: ptr UncheckedArray[int32]  # [20][n]: x+mu, x-mu, x+mu-nu; j >= n is receive position j-n
-    ord*: ptr UncheckedArray[int32]  # sites, the nin with all 20 neighbors local first
+    ord*: ptr UncheckedArray[int32]  # lanes: the local box lanes, the nin with x+-mu and x+mu-nu local first
     nin*: int
-    fresh*: bool  # the halos hold the current links, those of ex and of the box
+    fresh*: bool  # the halo of the box holds the current links
     box*: GpuBox[siteLanes(V)]  # the sites of the field kernels and their neighbors
     rev*: seq[SendList]  # the box lanes that compute sites of other ranks, to their owners
     hx*: array[4, GpuHaloEx[float]]  # lanes: the halo of the box of each direction, with blocks
@@ -42,10 +40,6 @@ template lo18*(V, k: untyped): untyped =
   ## real 0 of site k in a link field, real e is e*V further
   (k div V)*(18*V) + k mod V
 
-template nbF*(mu: untyped): untyped = mu
-template nbB*(mu: untyped): untyped = 4 + mu
-template nbD*(mu, nu: untyped): untyped = 8 + 3*mu + (if nu < mu: nu else: nu-1)  # x+mu-nu
-
 proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
   ## The links of lo on the device with the tables of the kernels and the
   ## box of reach 1.  With whole SIMD sites V is VLEN (the halos hold
@@ -55,59 +49,34 @@ proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
   let nd = lo.nDim
   let no = lo.nSitesOuter
   let n = V*no
-  let c = getDefaultComm()
   result.lo = lo
   result.n = n
-  var w = newSeq[int](nd)
-  for d in 0..<nd: w[d] = 1
-  let hl = lo.makeHaloLayout(w, w)
-  var offs = newSeq[seq[int32]](20)
-  for mu in 0..<nd:
-    offs[nbF(mu)] = newSeq[int32](nd)
-    offs[nbF(mu)][mu] = 1
-    offs[nbB(mu)] = newSeq[int32](nd)
-    offs[nbB(mu)][mu] = -1
-    for nu in 0..<nd:
-      if nu != mu:
-        var o = newSeq[int32](nd)
-        o[mu] = 1
-        o[nu] = -1
-        offs[nbD(mu,nu)] = o
-  let hm = hl.makeHaloMap(c, offs, sites = false)
-  for mu in 0..<nd:
-    result.ex[mu] = newGpuHaloEx[float](hm.gather, 18, n, V, c)
-  let src = hl.haloSource(hm.gather)
-  var nb = newSeq[int32](20*n)
-  for o in 0..<no:
-    for mu in 0..<nd:
-      let ef = int hl.neighborFwd[mu][o]
-      for d in [nbF(mu), nbB(mu)]:
-        let e = if d == nbF(mu): ef else: int hl.neighborBck[mu][o]
-        for l in 0..<V:
-          nb[d*n + V*o + l] = if e < no: int32(V*e + l) else: src[V*(e-no) + l]
-      for nu in 0..<nd:
-        if nu != mu:
-          let e = int hl.neighborBck[nu][ef]
-          for l in 0..<V:
-            nb[nbD(mu,nu)*n + V*o + l] = if e < no: int32(V*e + l) else: src[V*(e-no) + l]
-  result.nb = nb.toDevice
-  var od = newSeq[int32](n)
-  var m = 0
-  for pass in 0..1:
-    for k in 0..<n:
-      var loc = true
-      for d in 0..<20: loc = loc and nb[d*n + k] < int32(n)
-      if loc == (pass == 0):
-        od[m] = int32 k
-        inc m
-    if pass == 0: result.nin = m
-  result.ord = od.toDevice
   result.u = cast[ptr UncheckedArray[float]](gpuMalloc(4*18*n*sizeof(float)))
   when siteLanes(V) == 1:
     let (b, gm, rev) = laneBox(lo)
-    for mu in 0..<nd: result.hx[mu] = newGpuHaloEx[float](gm, 18, n, V, c, blocks = true)
+    for mu in 0..<nd: result.hx[mu] = newGpuHaloEx[float](gm, 18, n, V, getDefaultComm(), blocks = true)
+    var t = newSeq[int32](2*nd*b.nb)
+    gpuMemCpyToCpu(addr t[0], b.t, t.len*sizeof(int32))
+    var od = newSeq[int32](n)
+    var m = 0
+    for pass in 0..1:
+      for k in 0..<n:
+        var loc = true
+        for mu in 0..<nd:
+          let f = int t[mu*b.nb + k]
+          loc = loc and f < n and t[(nd + mu)*b.nb + k] < int32(n)
+          for nu in 0..<nd:
+            if nu != mu: loc = loc and t[(nd + nu)*b.nb + f] < int32(n)
+        if loc == (pass == 0):
+          od[m] = int32 k
+          inc m
+      if pass == 0: result.nin = m
+    result.ord = od.toDevice
   else:
     static: doAssert V == VLEN, "newGpuGauge: whole SIMD sites of VLEN lanes"
+    var w = newSeq[int](nd)
+    for d in 0..<nd: w[d] = 1
+    let hl = lo.makeHaloLayout(w, w)
     let (b, bm, rev) = siteBox(hl)
     result.hm = bm
     for mu in 0..<nd:
@@ -119,9 +88,7 @@ proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
 
 proc free*[V: static int](g: var GpuGauge[V]) =
   gpuFree(g.u)
-  gpuFree(g.nb)
-  gpuFree(g.ord)
-  for mu in 0..3: g.ex[mu].free
+  if g.ord != nil: gpuFree(g.ord)
   for mu in 0..3:
     if g.hx[mu] != nil: g.hx[mu].free
   g.box.free
@@ -156,26 +123,19 @@ proc copy*[V: static int](g: GpuGauge[V]; d, s: ptr UncheckedArray[float]) =
   onGpu(4*g.n):
     df := sf
 
-proc boxHalo[V: static int](g: GpuGauge[V]) =
-  ## the halo of the box of g.u, after the barrier of update
+proc update*[V: static int](g: var GpuGauge[V]) =
+  ## Exchanges the halo of the box of g.u.  The barrier keeps a peer from
+  ## rewriting a halo while a kernel of this rank still reads the previous
+  ## one.
+  if g.fresh: return
+  tic("gauge halo")
+  getDefaultComm().barrier
   when siteLanes(V) == 1:
     for mu in 0..3: g.hx[mu].pack(cast[ptr UncheckedArray[float]](addr g.u[18*mu*g.n]))
     for mu in 0..3: g.hx[mu].start
     for mu in 0..3: g.hx[mu].wait
   else:
     for mu in 0..3: g.hq[mu].update(g.hm, getDefaultComm())
-
-proc update*[V: static int](g: var GpuGauge[V]) =
-  ## Exchanges the halos of g.u, of ex and of the box.  The barrier keeps a
-  ## peer from rewriting a halo while a kernel of this rank still reads the
-  ## previous one.
-  if g.fresh: return
-  tic("gauge halo")
-  getDefaultComm().barrier
-  for mu in 0..3: g.ex[mu].pack(cast[ptr UncheckedArray[float]](addr g.u[18*mu*g.n]))
-  for mu in 0..3: g.ex[mu].start
-  for mu in 0..3: g.ex[mu].wait
-  g.boxHalo
   g.fresh = true
   toc("done")
 
@@ -197,12 +157,12 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
   ## Lanes: a stale halo with sends is exchanged while the kernel over the
   ## lanes with these neighbors local runs (that kernel also stores the send
   ## slots, which update does separately); the kernel over the other lanes
-  ## follows both exchanges.  SIMD sites: the exchanges, then one kernel.
+  ## follows the exchange.  SIMD sites: the exchange, then one kernel.
   block:
     const L = siteLanes(V)
     let n = g.n div L
     when L == 1:
-      let ns = if g.fresh: 0 else: g.ex[0].nsend  # send slots, the same in the 4 halos
+      let ns = if g.fresh: 0 else: g.hx[0].nsend  # send slots, the same in the 4 halos
     else:
       let ns = 0
     if ns == 0:
@@ -217,12 +177,12 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
         let u = g.u
         let od = g.ord
         let nin = g.nin
-        let si = g.ex[0].sidx
-        let st = g.ex[0].sstr
-        let sd0 = g.ex[0].sdst
-        let sd1 = g.ex[1].sdst
-        let sd2 = g.ex[2].sdst
-        let sd3 = g.ex[3].sdst
+        let si = g.hx[0].sidx
+        let st = g.hx[0].sstr
+        let sd0 = g.hx[0].sdst
+        let sd1 = g.hx[1].sdst
+        let sd2 = g.hx[2].sdst
+        let sd3 = g.hx[3].sdst
         getDefaultComm().barrier  # as in update
         let mi = max(4*nin, 1)
         onGpu(mi, 16):
@@ -242,9 +202,8 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
               let mu = i div nin
               let e = SiteV[1](int od[i - mu*nin])
               body
-        for d in 0..3: g.ex[d].start
-        for d in 0..3: g.ex[d].wait
-        g.boxHalo
+        for d in 0..3: g.hx[d].start
+        for d in 0..3: g.hx[d].wait
         let m = n - nin
         onGpu(4*m, 16):
           for i in gpuRange(4*m):
@@ -253,7 +212,8 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
             body
         g.fresh = true
 
-# 3x3 complex matrices as 18 reals, U_ab at 6a+2b (re) and 6a+2b+1 (im)
+# 3x3 complex matrices as 18 reals, U_ab at 6a+2b (re) and 6a+2b+1 (im), for
+# the array kernels of hypGpu, physics/stagGpu and hmc/hmcActionGpu
 
 proc mload*(m: var array[18, float]; u: ptr UncheckedArray[float]; o, st: int) {.gpuInline.} =
   forStatic i, 0, 17: m[i] = u[o + i*st]
@@ -287,21 +247,6 @@ proc mtah*(r: var array[18, float]; a: array[18, float]) {.gpuInline.} =
       else:
         r[6*i+2*j] = 0.5*(a[6*i+2*j] - a[6*j+2*i])
         r[6*i+2*j+1] = 0.5*(a[6*i+2*j+1] + a[6*j+2*i+1])
-
-template link*(m: untyped; nu: static int; j: untyped) =
-  ## m = U_nu at site j, local or from the halo, in kernels with the locals
-  ## n, u, nb, ro, rs, h0..h3 of a GpuGauge
-  let jj = j
-  if jj < n:
-    mload(m, u, 18*nu*n + lo18(V, jj), V)
-  else:
-    let p = jj - n
-    let o = int ro[p]
-    let st = int rs[p]
-    when nu == 0: mload(m, h0, o, st)
-    elif nu == 1: mload(m, h1, o, st)
-    elif nu == 2: mload(m, h2, o, st)
-    else: mload(m, h3, o, st)
 
 proc actionA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs): float =
   ## the gauge action plaq + adjplaq of g.u, as actionA, which also rejects
