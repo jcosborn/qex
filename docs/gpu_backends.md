@@ -411,7 +411,11 @@ hardware thread). With the variable one 16^4 trajectory of
 1.26. A build without `-fsycl-targets` carries SPIR-V, which IGC compiles
 when the program runs: set the variable in the run environment there.
 OpenMP offload builds for Intel GPUs go through the same compiler, and the
-variable acts on them in the same way.
+variable acts on them in the same way. They do not need it on PVC: without
+it only `actionA`, `plaqs` and `reunit` of the GPU HMC programs take IGC's
+second attempt, and a trajectory of `staghmcgpu_sh` at 24^4 and 32^4 took
+1.001 and 0.999 of its time with the variable; the OpenMP example above
+sets none.
 
 ### CUDA with clang
 
@@ -455,7 +459,9 @@ build raises the iteration limit of Nim's VM from 10^7 to 10^9, which
 requires too many iterations" below it). The setting unrolls host code
 too: on a GB300 node (Grace host, clang 23) the Nim phase of `tongpu` took
 175 s against 28 s, and the build of `tsu3` 444 s against 58 s, most of it
-the C++ compile of unrolled host code.
+the C++ compile of unrolled host code. The Nim phase of `staghmcgpu_sh`
+took 341 s and 6.0 GB with the setting, against 200 s and 5.0 GB with nvcc,
+one build at a time on an H100 node of JLSE (Xeon 8468).
 
 ### CUDA with nvcc
 
