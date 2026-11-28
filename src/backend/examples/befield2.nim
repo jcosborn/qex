@@ -8,9 +8,10 @@
 ## Field style: QEX site types and operators on GpuField views, applied to
 ## the site values in place (direct) or to copies loaded first (load), with
 ## one site of the four directions per thread, or one link per thread on a
-## field of all links (links).  The array style loads 18 reals per link and
-## calls the procs of gaugeGpu, one link per thread; exp: the polynomial and
-## squaring of gaugeGpu before it used QEX's expAH, against expAH.
+## field of all links (links).  The array style loads 18 reals per link with
+## the procs of gaugeGpu and multiplies them with mmul and mmulNA below, one
+## link per thread; exp: the polynomial and squaring of gaugeGpu before it
+## used QEX's expAH, against expAH.
 ##   -lat: lattice (default 16,16,16,16)  -reps: repetitions (default 20)
 import qex, gauge, physics/qcdTypes
 import backend/[accel, cgfield]
@@ -65,6 +66,26 @@ proc allLinks(d: Arr): GF =
   result = gpuFieldView(lo, typeof(u[0][0]), d)
   result.d.n = 4*result.d.n
   result.d.ne = 0
+
+# products of 3x3 complex matrices as 18 reals, U_ab at 6a+2b (re) and 6a+2b+1 (im)
+
+proc mmul(r: var array[18, float]; a, b: array[18, float]) {.gpuInline.} =
+  ## r = a b
+  forStatic i, 0, 2:
+    forStatic j, 0, 2:
+      var re, im = 0.0
+      forStatic k, 0, 2: cmac(re, im, a[6*i+2*k], a[6*i+2*k+1], b[6*k+2*j], b[6*k+2*j+1])
+      r[6*i+2*j] = re
+      r[6*i+2*j+1] = im
+
+proc mmulNA(r: var array[18, float]; a, b: array[18, float]) {.gpuInline.} =
+  ## r = a b^+
+  forStatic i, 0, 2:
+    forStatic j, 0, 2:
+      var re, im = 0.0
+      forStatic k, 0, 2: cmac(re, im, a[6*i+2*k], a[6*i+2*k+1], b[6*j+2*k], -b[6*j+2*k+1])
+      r[6*i+2*j] = re
+      r[6*i+2*j+1] = im
 
 proc mexp(r: var array[18, float]; a: array[18, float]) {.gpuInline.} =
   ## r = exp(a) for anti-Hermitian a: exp(a/2^k) by its Taylor polynomial of

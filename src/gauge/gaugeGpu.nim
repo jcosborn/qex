@@ -143,28 +143,10 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
     forLocal(g.box, 4, mu, e): body
 
 # 3x3 complex matrices as 18 reals, U_ab at 6a+2b (re) and 6a+2b+1 (im), for
-# the array kernels of physics/stagGpu and for backend/examples/befield2
+# the array kernels of physics/stagGpu
 
 proc mload*(m: var array[18, float]; u: ptr UncheckedArray[float]; o, st: int) {.gpuInline.} =
   forStatic i, 0, 17: m[i] = u[o + i*st]
-
-proc mmul*(r: var array[18, float]; a, b: array[18, float]) {.gpuInline.} =
-  ## r = a b
-  forStatic i, 0, 2:
-    forStatic j, 0, 2:
-      var re, im = 0.0
-      forStatic k, 0, 2: cmac(re, im, a[6*i+2*k], a[6*i+2*k+1], b[6*k+2*j], b[6*k+2*j+1])
-      r[6*i+2*j] = re
-      r[6*i+2*j+1] = im
-
-proc mmulNA*(r: var array[18, float]; a, b: array[18, float]) {.gpuInline.} =
-  ## r = a b^+
-  forStatic i, 0, 2:
-    forStatic j, 0, 2:
-      var re, im = 0.0
-      forStatic k, 0, 2: cmac(re, im, a[6*i+2*k], a[6*i+2*k+1], b[6*j+2*k], -b[6*j+2*k+1])
-      r[6*i+2*j] = re
-      r[6*i+2*j+1] = im
 
 proc mtah*(r: var array[18, float]; a: array[18, float]) {.gpuInline.} =
   ## r = (a - a^+)/2 - tr(a - a^+)/6

@@ -117,9 +117,9 @@ other precision, in `E`. A kernel written over `E` and `VE` is lane code on
 a device and SIMD code on the CPU. A table per outer site names the outer
 site of the neighbors and the swap of its lanes (`perm`), see `dslash` of
 [`physics/stagGpu`](../src/physics/stagGpu.nim). gaugeGpu keeps the
-helpers of such kernels on links of 18 reals: `mload`, `mtah` and `lo18`
-for StagGpu, `mmul` and `mmulNA` for `backend/examples/befield2`, which
-compares them with field code.
+helpers of such kernels on links of 18 reals for StagGpu: `mload`, `mtah`
+and `lo18`. `backend/examples/befield2` compares kernels of this kind with
+field code.
 
 ## Field code
 
