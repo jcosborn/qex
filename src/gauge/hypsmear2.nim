@@ -59,12 +59,15 @@ proc init*[L,F,T,G](ht: var HypTemps[L,F,T], gf: G, comm: Comm) =
   toc "makeHalo"
   const hmtype = 0
   when hmtype == 0:
+    # every halo site, for simplicity: all steps of -1, 0, 1 per direction.
+    # The corners alone miss the sites at step 0 in a direction whose outer
+    # extent is 1.
     var offsets = newSeq[array[4,int32]](0)
-    for k in 0..15:  # use all corners for simplicity
-      var t = [1'i32,1,1,1]
-      for i in 0..<4:
-        if k.testBit i: t[i] = -1
-      offsets.add t
+    for a in -1'i32..1:
+      for b in -1'i32..1:
+        for c in -1'i32..1:
+          for d in -1'i32..1:
+            if a != 0 or b != 0 or c != 0 or d != 0: offsets.add [a,b,c,d]
     ht.hm = ht.hl.haloMap(comm, offsets)
   elif hmtype == 1:
     var offsets = newSeq[array[4,int32]](0)
