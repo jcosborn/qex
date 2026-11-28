@@ -49,6 +49,10 @@ type
     nq*: int
 
 template ix(mu, nu: untyped): untyped = 3*mu + (if nu < mu: nu else: nu-1)
+template other(mu, nu, j: untyped): untyped =
+  ## direction j (0 or 1) of the two other than mu and nu, ascending,
+  ## without a branch: the device threads of a warp differ in mu and nu
+  (let otA = j + ord(j >= min(mu, nu)); otA + ord(otA >= max(mu, nu)))
 
 template links(lo: Layout; d: ptr UncheckedArray[float]): untyped =
   ## an array like GpuGauge.u as 4 fields
@@ -179,15 +183,15 @@ proc smear*[V: static int](h: var HypGpu[V]; c: HypCoefs; g: var GpuGauge[V]; fl
     if fmu.valid:
       var s {.noInit.}, r {.noInit.}: evalType(fv[0][e])
       s := m2*hu[mu][e]
-      for a in 0..3:
-        if a != mu and a != nu:
-          let fa = b.nbrFwd(a, e)
-          let ba = b.nbrBck(a, e)
-          if fa.valid and ba.valid:
-            let fmuba = b.nbrBck(a, fmu)
-            if fmuba.valid:
-              let k = 6 - mu - nu - a
-              staple(s, a2, rd(v1[ix(a, k)]), rd(v1[ix(mu, k)]), e, fa, fmu, ba, fmuba)
+      for j in 0..1:
+        let a = other(mu, nu, j)
+        let fa = b.nbrFwd(a, e)
+        let ba = b.nbrBck(a, e)
+        if fa.valid and ba.valid:
+          let fmuba = b.nbrBck(a, fmu)
+          if fmuba.valid:
+            let k = 6 - mu - nu - a
+            staple(s, a2, rd(v1[ix(a, k)]), rd(v1[ix(mu, k)]), e, fa, fmu, ba, fmuba)
       v2x[q][e] := s
       r.projectU s
       v2[q][e] := r
@@ -198,12 +202,12 @@ proc smear*[V: static int](h: var HypGpu[V]; c: HypCoefs; g: var GpuGauge[V]; fl
     let fmu = b.nbrFwd(mu, e)
     var s {.noInit.}, r {.noInit.}: evalType(fv[0][e])
     s := m3*hu[mu][e]
-    for nu in 0..3:
-      if nu != mu:
-        let fnu = b.nbrFwd(nu, e)
-        let bnu = b.nbrBck(nu, e)
-        let fmubnu = b.nbrBck(nu, fmu)
-        staple(s, a3, rd(v2[ix(nu, mu)]), rd(v2[ix(mu, nu)]), e, fnu, fmu, bnu, fmubnu)
+    for j in 0..2:
+      let nu = j + ord(j >= mu)
+      let fnu = b.nbrFwd(nu, e)
+      let bnu = b.nbrBck(nu, e)
+      let fmubnu = b.nbrBck(nu, fmu)
+      staple(s, a3, rd(v2[ix(nu, mu)]), rd(v2[ix(mu, nu)]), e, fnu, fmu, bnu, fmubnu)
     v3x[mu][e] := s
     r.projectU s
     fv[mu][e] := r
@@ -286,13 +290,13 @@ proc force*[V: static int](h: HypGpu[V]; c: HypCoefs; g: GpuGauge[V]; fl, f, sg:
     s := 0
     var hit = false
     if fmu.valid and fnu.valid and bnu.valid and b.nbrBck(nu, fmu).valid:
-      for a in 0..3:
-        if a != mu and a != nu:
-          let k = 6 - mu - nu - a
-          let fa = b.nbrFwd(a, e)
-          let ba = b.nbrBck(a, e)
-          let fmuba = b.nbrBck(a, fmu)
-          symderiv(hit, s, rd(v1[ix(a, nu)]), rd(v1[q]), rd(c2[ix(a, k)]), rd(c2[ix(mu, k)]), e, fa, fmu, ba, fmuba, inBox)
+      for j in 0..1:
+        let a = other(mu, nu, j)
+        let k = 6 - mu - nu - a
+        let fa = b.nbrFwd(a, e)
+        let ba = b.nbrBck(a, e)
+        let fmuba = b.nbrBck(a, fmu)
+        symderiv(hit, s, rd(v1[ix(a, nu)]), rd(v1[q]), rd(c2[ix(a, k)]), rd(c2[ix(mu, k)]), e, fa, fmu, ba, fmuba, inBox)
     if hit:
       r.projectUderiv(v1[q][e], v1x[q][e], a2*s)
       c1[q][e] := r
@@ -307,17 +311,17 @@ proc force*[V: static int](h: HypGpu[V]; c: HypCoefs; g: GpuGauge[V]; fl, f, sg:
     var s {.noInit.}: evalType(fv[0][e])
     s := 0
     var hit = false
-    for nu in 0..3:
-      if nu != mu:
-        let fnu = b.nbrFwd(nu, e)
-        let bnu = b.nbrBck(nu, e)
-        let fmubnu = if fmu.valid: b.nbrBck(nu, fmu) else: fmu
-        symderiv(hit, s, rd(hu[nu]), rd(hu[mu]), rd(c1[ix(nu, mu)]), rd(c1[ix(mu, nu)]), e, fnu, fmu, bnu, fmubnu, inBox)
+    for j in 0..2:
+      let nu = j + ord(j >= mu)
+      let fnu = b.nbrFwd(nu, e)
+      let bnu = b.nbrBck(nu, e)
+      let fmubnu = if fmu.valid: b.nbrBck(nu, fmu) else: fmu
+      symderiv(hit, s, rd(hu[nu]), rd(hu[mu]), rd(c1[ix(nu, mu)]), rd(c1[ix(mu, nu)]), e, fnu, fmu, bnu, fmubnu, inBox)
     s := a1*s + m3*rd(c3[mu])[e]
-    for nu in 0..3:
-      if nu != mu:
-        s += m2*rd(c2[ix(mu, nu)])[e]
-        s += m1*rd(c1[ix(mu, nu)])[e]
+    for j in 0..2:
+      let nu = j + ord(j >= mu)
+      s += m2*rd(c2[ix(mu, nu)])[e]
+      s += m1*rd(c1[ix(mu, nu)])[e]
     cf[mu][e] := s
   toc("thin links")
   lo.comm.barrier  # peers may still read the previous force
