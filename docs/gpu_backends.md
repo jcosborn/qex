@@ -413,9 +413,10 @@ when the program runs: set the variable in the run environment there.
 OpenMP offload builds for Intel GPUs go through the same compiler, and the
 variable acts on them in the same way. They do not need it on PVC: without
 it only `actionA`, `plaqs` and `reunit` of the GPU HMC programs take IGC's
-second attempt, and a trajectory of `staghmcgpu_sh` at 24^4 and 32^4 took
-1.001 and 0.999 of its time with the variable; the OpenMP example above
-sets none.
+second attempt, and a trajectory of `staghmcgpu_sh` at 24^4 and 32^4 takes
+the same time within 0.1% with and without the variable; the OpenMP
+example above sets none. `reunit` takes 1.00 of the time of its array
+kernel at 32^4 without the variable and 0.89 with it.
 
 ### CUDA with clang
 
