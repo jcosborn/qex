@@ -16,12 +16,11 @@ import qex
 import gauge
 import comms/[gather, halo, halogpu]
 import backend/accel
-import backend/cgfield except n, p  # n and p are kernel locals here (forLinks)
+import backend/cgfield
 # Nim looks up names of the kernels of these generic procs in the program:
 # the toGpu of a captured GpuSum, the views and read views of the box and
 # their indices.
-export accel, halogpu
-export cgfield except n, p
+export accel, halogpu, cgfield
 import physics/qcdTypes
 import base/metaUtils
 getOptimPragmas()
