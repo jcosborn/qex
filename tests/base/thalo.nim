@@ -292,6 +292,28 @@ suite "Halo":
         check(checkRev(g2, hl2, haloMap(hl2, comm, cs), cs) == 0)
     layoutCase(lo.physGeom, 4)
 
+  test "update and plaquette on ranks with an odd origin":
+    # Lanes 2,2,1,1 (V = 4). z and t have local extent 3 wherever the rank
+    # count along them is even and 6 elsewhere, which keeps the lattice even.
+    # From 2 ranks on, half the ranks along such a direction have an origin of
+    # odd parity, where the interior sites once went into the wrong half of
+    # the tables.
+    let rg = latticeFromLocalLattice(@[1,1,1,1], nRanks)  # ranks per direction
+    var lat = @[4*rg[0], 4*rg[1], 0, 0]
+    for d in 2..3: lat[d] = (if rg[d] mod 2 == 0: 3 else: 6)*rg[d]
+    let lo2 = newLayout(lat, 4, rg, @[2,2,1,1])
+    var g2 = newSeq[type(lo2.ColorMatrix(3))](4)
+    for mu in 0..3: g2[mu] = lo2.ColorMatrix(3)
+    let hl2 = haloLayout(lo2, [1,1,1,1], [1,1,1,1])
+    echo "lattice ", lo2.physGeom, " ranks ", lo2.rankGeom, " lanes ", lo2.innerGeom, " origin ", lo2.coordmin
+    check(checkUpdate(g2, hl2, haloMap(hl2, comm, corners), corners) == 0)
+    check(checkRev(g2, hl2, haloMap(hl2, comm, corners), corners) == 0)
+    var r2 = lo2.newRNGField(RngMilc6, 987654321)
+    threads: g2.random r2
+    let p = g2.plaq
+    let hp = haloPlaq(g2, hl2, haloMap(hl2, comm, axes))
+    for k in 0..<p.len: check(hp[k] ~ 6.0*p[k])
+
   test "plaquette":
     threads: g.random r
     let p = g.plaq
