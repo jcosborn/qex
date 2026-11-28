@@ -265,15 +265,15 @@ proc forceA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs; p: ptr Unc
     var f {.noInit.}, s {.noInit.}: evalType(pv[0][e])
     f := 0
     let em = b.nbrFwd(mu, e)
-    for nu in 0..3:
-      if nu != mu:
-        let en = b.nbrFwd(nu, e)
-        let eb = b.nbrBck(nu, e)
-        let ec = b.nbrBck(nu, em)
-        s := h[mu][e] * h[nu][em] * h[mu][en].adj * h[nu][e].adj  # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
-        f += (cp + ca*trace(s).adj) * s
-        s := h[mu][e] * h[nu][ec].adj * h[mu][eb].adj * h[nu][eb]  # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
-        f += (cp + ca*trace(s).adj) * s
+    for k in 0..2:
+      let nu = k + ord(k >= mu)  # nu != mu without a branch: the device threads of a warp differ in mu
+      let en = b.nbrFwd(nu, e)
+      let eb = b.nbrBck(nu, e)
+      let ec = b.nbrBck(nu, em)
+      s := h[mu][e] * h[nu][em] * h[mu][en].adj * h[nu][e].adj  # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
+      f += (cp + ca*trace(s).adj) * s
+      s := h[mu][e] * h[nu][ec].adj * h[mu][eb].adj * h[nu][eb]  # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
+      f += (cp + ca*trace(s).adj) * s
     s.projectTAH f
     pv[mu][e] -= t*s
   toc("done")
