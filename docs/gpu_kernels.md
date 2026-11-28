@@ -649,7 +649,12 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
   sites in the order of forLocal, the order of the HYP kernels. body may
   read `g.u` at e, x+-nu and x+mu-nu.
 
-The gauge force of gaugeGpu:
+The gauge force of gaugeGpu multiplies by U_mu(x) once per link: over the
+staples S of the plaquettes P = U_mu(x) S,
+
+    F_mu(x) = TAH U_mu(x) sum_S conj(c_p/3 + 2 c_a/9 tr U_mu(x) S) S,   tr U_mu(x) S = dot(U_mu(x)^+, S)
+
+13 matrix products per link against 18 for the plaquettes one by one.
 
 ```nim
 let b = g.box
@@ -661,48 +666,81 @@ forLinks(g, mu, e):
   var f {.noInit.}, s {.noInit.}: evalType(pv[0][e])
   f := 0
   let em = b.nbrFwd(mu, e)
-  for nu in 0..3:
-    if nu != mu:
-      let en = b.nbrFwd(nu, e)
-      let eb = b.nbrBck(nu, e)
-      let ec = b.nbrBck(nu, em)
-      s := h[mu][e] * h[nu][em] * h[mu][en].adj * h[nu][e].adj  # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
-      f += (cp + ca*trace(s).adj) * s
-      s := h[mu][e] * h[nu][ec].adj * h[mu][eb].adj * h[nu][eb]  # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
-      f += (cp + ca*trace(s).adj) * s
-  s.projectTAH f
-  pv[mu][e] -= t*s
+  for k in 0..2:
+    let nu = k + ord(k >= mu)  # nu != mu without a branch: the device threads of a warp differ in mu
+    let en = b.nbrFwd(nu, e)
+    let eb = b.nbrBck(nu, e)
+    let ec = b.nbrBck(nu, em)
+    s := h[nu][em] * h[mu][en].adj * h[nu][e].adj  # S = U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
+    f += (cp + ca*dot(h[mu][e].adj, s).adj) * s  # tr U_mu(x) S = dot(U_mu(x)^+, S)
+    s := h[nu][ec].adj * h[mu][eb].adj * h[nu][eb]  # S = U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
+    f += (cp + ca*dot(h[mu][e].adj, s).adj) * s
+  s := h[mu][e] * f
+  f.projectTAH s
+  pv[mu][e] -= t*f
 ```
 
-A body that works on the lanes of a site as arrays loops over them;
-`let hv = h[mu]` in a kernel is a GpuHaloView, whose `f` and `h` array
-code reads as reals. From setLinks of StagGpu:
+A body that works on the lanes of a site as arrays loops over them.
+setLinks of StagGpu reads the local links from the array of the gauge
+field, `let u = g.u` before the launch, and the halo lanes from `h` of the
+box view `h[mu]`:
 
 ```nim
 const L = siteLanes(V)
 forLinks(g, mu, si):
   let sj = b.nbrBck(mu, si)  # x-mu
-  let hv = h[mu]  # lane k < n at lo18(V, k) of hv.f, lane k >= n at lo18(V, k-n) of hv.h
-  let hf = cast[ptr UncheckedArray[float]](hv.f)
-  let hh = cast[ptr UncheckedArray[float]](hv.h)
+  let hh = cast[ptr UncheckedArray[float]](h[mu].h)  # lane k >= n of the box at lo18(V, k-n)
   for l in 0..<L:  # the lanes of si and of sj
     let k = L*si[] + l
     let kb = L*sj[] + l
+    let ol = nl*mu*n + uo(V, k, nl)
+    var x {.noInit.}: array[18, float]
+    mload(x, u, 18*mu*n + lo18(V, k), V)
+    let sf = sg[mu*n + k]
+    put(lf, ol, V, x, sf, nl)
+    if kb < n: mload(x, u, 18*mu*n + lo18(V, kb), V)
+    else: mload(x, hh, lo18(V, kb - n), V)
 ```
 
 The halo storage of both forms is in the layout of a link field (lanes:
 receive position p of the blocks; SIMD sites: halo site p div V, lane
 p mod V).
 
-**The order of the sites.** The text of a kernel decides less of its time
-than the order in which the threads take the sites. An earlier forLinks ran
-direction major: one direction of the links of all sites, then the next. In
-forLocal's order the four directions of a sub-group of 16 lanes run in
-consecutive sub-groups, and the links that one direction reads at the
-neighbors are still in the L2 cache when the next direction reads them. On
-H100 the gauge force at 32^4 read 9.8 GB per call from memory direction
-major and 2.5 GB in forLocal's order, with L2 hits of 28 to 31% against 65
-to 69%. The same kernel text, at 32^4 on one device:
+**Copies from the array of the field.** The views of the box form their
+addresses through integer casts: with `addr` Nim copied whole sites. nvcc
+and clang emit generic loads (LD in place of LDG) for such an address.
+setLinks, which only moves links, shows it most. On H100 with nvcc its
+SASS through the views held 23 LDG and 36 LD,
+before this work 177 to 194 LDG, and it moved data at 63 to 65% of the DRAM
+peak against 84%. setLinks per launch at 24^4 (`staghmcgpu` on H100 and
+MI300X, `staghmcgpu_sh` in double precision on GB300 and GH200):
+
+| Device, backend | before this work [us] | through the views of the box [us] | from the array of the field [us] |
+|---|---|---|---|
+| H100, nvcc | 281.6 | 397.5 | 277.8 |
+| H100, clang CUDA | 283.2 | 392.0 | 290.5 |
+| GB300, nvcc | 144.8 | 174.5 | 145.5 |
+| GH200, nvcc | 219.5 | 317.8 | 201.8 |
+| MI300X, HIP | 222.2 | 221.9 | 222.9 |
+
+A kernel that only copies local data therefore reads them from the array
+of the field. On PVC setLinks took 0.85 to 0.88 of its time before this
+work with the loads from the array, and was faster than before with the
+views too. Views that form their addresses by pointer arithmetic were
+measured as well: on H100 setLinks took its time before this work, the
+gauge force 0.92 to 0.94 of its time with clang and 0.99 with nvcc (0.93 on
+MI300X), and the plaquette and action kernels 1.06 to 1.12 of theirs. The
+views keep the casts.
+
+**The order of the sites.** An earlier forLinks ran direction major: one
+direction of the links of all sites, then the next. In forLocal's order the
+four directions of a sub-group of 16 lanes run in consecutive sub-groups,
+and the links that one direction reads at the neighbors are still in the L2
+cache when the next direction reads them. On H100 the gauge force at 32^4
+read 9.8 GB per call from memory direction major and 2.5 GB in forLocal's
+order, with L2 hits of 28 to 31% against 65 to 69%. The kernel text timed
+in both orders had a branch on `nu != mu` and 18 matrix products per link;
+at 32^4 on one device:
 
 | Device, backend | direction major [ms per call] | forLocal's order [ms per call] | array kernel [ms per call] |
 |---|---|---|---|
@@ -712,13 +750,83 @@ to 69%. The same kernel text, at 32^4 on one device:
 | MI300X, HIP | 2.97 | 2.21 | 4.69 |
 | H100, nvcc | 3.17 | 1.97 | 3.90 |
 | H100, clang CUDA | 3.40 | 1.73 | 2.99 |
+| GB300, nvcc | 16.71 | 22.11 | 15.35 |
+| GH200, nvcc | 2.769 | 1.946 | 3.543 |
 
 In forLocal's order a trajectory of `staghmcgpu_sh` takes 0.982 to 0.991
 of its time in the direction major order on PVC with both backends on 1
 and 2 tiles, 0.988 (nvcc) and 0.976 (clang) on one H100, and the same time
-within 1% on 2 H100 and on MI300X. With SIMD sites on the CPU backend (EPYC 7742, 32
-ranks of 4 threads) the two orders take the same time within 2%; on one
-rank of 16 threads forLocal's order is 32% faster.
+within 1% on 2 H100 and on MI300X; on GB300, with the branch, 1.015 (24^4,
+double precision). With SIMD sites on the CPU backend (EPYC 7742) the
+gauge force took 2.96 ms in forLocal's order against 3.01 ms direction
+major at 24^4 on 32 ranks of 4 threads, 13.0 against 13.5 ms at 32^4, and
+6.76 against 9.91 ms at 16^4 on one rank of 16 threads.
+
+**No branch on the field index.** In a body of forBox or forLocal, and so
+of forLinks, control flow depends on the site alone: no branch on `q`,
+`mu` or `nu`, and no loop count that depends on them. The device threads
+of one field are a group of 16 lanes, so an NVIDIA warp of 32 threads holds
+2 fields and an AMD wavefront of 64 holds 4. A warp runs every pass that
+any of its threads needs: with `if nu != mu` inside `for nu in 0..3` each
+warp ran four passes where a thread needs three. Arithmetic selection costs
+nothing:
+
+```nim
+for k in 0..2:
+  let nu = k + ord(k >= mu)  # the three directions other than mu
+for j in 0..1:
+  let a = other(mu, nu, j)   # the two other than mu and nu (hypGpu)
+```
+
+Conditions on the site (`valid`, `b.owns`) diverge only at the edge of the
+box. On PVC a sub-group of 16 lanes runs one field, and the CPU backend
+runs the 16 lanes of a field in one host thread: there the branch does not
+diverge. On PVC the gauge force without it still took 5.454 against 5.818
+ms with SYCL at 32^4.
+
+On GB300 the kernels are bound by the FP64 instructions they issue. Field
+over array of the gauge force at 24^4 / 32^4 with nvcc: direction major
+1.089 / 1.087, forLocal's order with the branch 1.441 / 1.440, without the
+branch 1.090 / 1.088, and with the product by U_mu(x) once per link
+0.981 / 0.979. FP64 instructions per link, Nsight Compute at 16^4:
+
+| Kernel | thread instructions per link | warp instructions x 32 per link |
+|---|---|---|
+| array kernel | 2201 | 2201 |
+| forLocal's order, with the branch | 2372 | 3144 |
+| without the branch | 2372 | 2372 |
+| without the branch, 13 products | 2108 | 2108 |
+
+A warp instruction of the kernel with the branch had 24.2 active threads
+on average, those of the others 32.0. Four HYP kernels took their
+directions with branches. Without them on GB300 the HYP smear takes 0.841
+of the time of the array kernels in place of 1.001 and the force 0.807 in
+place of 0.956, at 24^4 and 32^4, with 31.4 to 32.0 active threads per warp
+instruction in the four kernels in place of 24.1 to 25.6. On H100 the four
+kernels take 0.82 to 0.93 of their time with the branches. On MI300A the
+smear takes 0.91 to 0.93 and the force 0.93 to 0.99 of their time with
+them; on MI300X, where the HYP kernels are bound by memory bandwidth, level
+3 of the smear takes 0.93 to 0.95, and the other three kernels move by -6
+to +8%. On
+PVC the four kernels move by -2.8 to +3.4%, and one of them, the thin links
+of the force, now spills 1280 B per hardware thread with SYCL and 896 B
+with OpenMP offload. The array kernels from before this work hold the same
+branches (1.25 to 1.50 warp instructions per thread instruction in four of
+them on GH200), and the field kernels now run ahead of them on the NVIDIA
+devices.
+
+The gauge force at 32^4 on one device, in forLocal's order:
+
+| Device, backend | with the branch, 18 products [ms per call] | without the branch, 18 products [ms per call] | without the branch, 13 products [ms per call] | array kernel [ms per call] |
+|---|---|---|---|---|
+| PVC (one tile), SYCL | 5.818 | 5.454 | 5.234 | 8.18 |
+| PVC (one tile), OpenMP offload | 5.865 | 5.743 | 5.505 | 8.22 |
+| MI300X, HIP | 2.363 | 2.056 | 2.047 | 4.758 |
+| MI300A, HIP | 2.814 | 2.366 | 2.362 | 5.735 |
+| H100, nvcc | 1.967 | 1.353 | 1.333 | 3.904 |
+| H100, clang CUDA | 1.727 | 1.532 | 1.459 | 2.990 |
+| GB300, nvcc | 22.11 | 16.71 | 15.03 | 15.35 |
+| GH200, nvcc | 1.948 | 1.276 | 1.269 | 3.548 |
 
 **Sub-groups of 16.** Kernels that hold more than two matrices at a time
 launch with `onGpu(n, 16)`; forBox, forLocal and forLinks do. A sub-group
@@ -784,9 +892,25 @@ b.fill(v1, 12)
 ```
 
 `hu = rd(g.halos)` are the links with their halos, `fv` the smeared links,
-`staple` the two terms of S_nu. The kernels read the links and the staple
-operands (v1, v2 and the chains c1, c2, c3) through read views, the inputs
-of `projectU` and `projectUderiv` through the views themselves.
+`staple` the two terms of S_nu. The kernels of 12 fields take mu and nu
+from the field index `q` as above; smear level 3 and the thin links of the
+force sum over the three directions other than mu, smear level 2 and force
+level 1 over the two other than mu and nu, both without a branch ([Loops on
+the box](#loops-on-the-box)):
+
+```nim
+template other(mu, nu, j: untyped): untyped =
+  ## direction j (0 or 1) of the two other than mu and nu, ascending
+  (let otA = j + ord(j >= min(mu, nu)); otA + ord(otA >= max(mu, nu)))
+for j in 0..2:
+  let nu = j + ord(j >= mu)  # level 3, thin links
+for j in 0..1:
+  let a = other(mu, nu, j)  # level 2, force level 1
+```
+
+The kernels read the links and the staple operands (v1, v2 and the chains
+c1, c2, c3) through read views, the inputs of `projectU` and
+`projectUderiv` through the views themselves.
 
 The first smear allocates the box fields for the box of its GpuGauge and
 builds the reverse exchange (collective); later calls take a GpuGauge with
@@ -1279,37 +1403,44 @@ The CPU backend is the development platform and a target of its own.
 
 With SIMD sites the field kernels run at the speed of the same site code
 in a `threads:` block. Time of the field code over the time of the array
-kernels it replaced, mean of pass 2 of `begauge` and `behyp` in the faster
-of two jobs, on Crux (two EPYC 7742, CCE 21, 4 lanes):
+kernels it replaced, the fastest mean of pass 2 of `begauge` and `behyp`
+over two or three jobs, on Crux (two EPYC 7742, CCE 21, 4 lanes):
 
 | Kernel | 24^4 on 32 ranks of 4 threads | 16^4 on 1 rank of 16 threads |
 |---|---|---|
-| gauge action | 0.33 | 0.40 |
+| gauge action | 0.33 | 0.41 |
 | plaquettes | 0.25 | 0.31 |
-| gauge force | 0.34 | 0.50 |
-| norm2 of the momenta | 0.67 | 0.09 |
-| link update | 0.49 | 0.48 |
-| halo update of the links (the box against the old exchange) | 1.26 | 9.6 |
+| gauge force | 0.31 | 0.49 |
+| norm2 of the momenta | 0.66 | 0.08 |
+| link update | 0.50 | 0.49 |
+| halo update of the links (the box against the old exchange) | 1.29 | 10.2 |
 | random momenta | 1.69 | 1.90 |
-| gaussian vectors | 1.46 | 1.43 |
+| gaussian vectors | 1.44 | 1.43 |
 | HYP smear | 1.07 | 1.21 |
-| HYP force | 0.74 | 0.73 |
-| reunit | 0.40 | 0.35 |
+| HYP force | 0.75 | 0.73 |
+| reunit | 0.43 | 0.35 |
 
-A trajectory of `staghmcgpu_sh` at 24^4 on 32 ranks took 0.908 (double
-precision) and 0.895 (mixed) of its time before, and 0.927 at 16^4 on one
+A trajectory of `staghmcgpu_sh` at 24^4 on 32 ranks takes 0.912 (double
+precision) and 0.897 (mixed) of its time before, and 0.917 at 16^4 on one
 rank; against `staghmc_sh`, which computes on host fields, 1.11 at 24^4 on
-32 ranks (1.21 before) and 0.39 on one rank. The rows above 1:
+32 ranks (1.21 before) and 0.385 on one rank. The rows above 1:
 
 - HYP smear: with every direction split the box at 24^4 on 32 ranks has
-  7168 sites that compute, 2.77 times the 2592 local outer sites, and fill
-  gives 6720 lanes of each level field the values of their owners; on one
-  rank fill copies 16016 halo sites per field, 0.47 s per trajectory at
-  16^4. Smear and force together took 0.86 of their time before per
-  trajectory at 24^4 on 32 ranks.
+  7168 sites that compute, 2.77 times the 2592 local outer sites. Levels 1
+  to 3 on it take 2.245 s per trajectory against 2.378 s before. The smear
+  loses through fill, which gives 6720 lanes of each level field the values
+  of their owners (0.33 s per trajectory, 10% of the smear), and through
+  its share of the box exchange. On one rank fill copies 16016 halo sites
+  per field, 0.47 s per trajectory at 16^4. Per trajectory at 24^4 on 32
+  ranks the HYP smear takes 3.162 s against 2.872 s before, the HYP force
+  5.001 s against 6.501 s.
 - Halo update: QEX's Halo.update of the box with its site gather. At 24^4 on
-  32 ranks it runs once per link update, 84 times and 0.84 s per
-  trajectory. On one rank the old exchange had nothing to do; the box fills
+  32 ranks it runs once per link update, 84 times and 0.81 s per
+  trajectory, 9.7 ms per call against 7.2 ms for the old exchange: 60% of
+  it the lane gather with its messages, 35% the site part, 5% the fill of
+  the mixed lanes. The box replaces the exchanges of HYP and of the thin
+  links, and all exchanges together take 1.23 s per trajectory against
+  0.71 s. On one rank the old exchange had nothing to do; the box fills
   its copies, 8.4 ms at 24^4.
 - RNG fills: each lane store rewrites the whole vector of its outer site
   ([Views](#views)), and the draws are scalar in both forms.
@@ -1327,146 +1458,213 @@ unroll their maths.
 
 ## Speed on devices
 
-Measured on PVC (Sunspot), MI300X and H100 (JLSE) and MI300A (Tuolumne),
-with the field kernels of the library against the hand written array
-kernels they replaced (frozen in `backend/examples`, timed by `begauge`
-and `behyp`): both forms in turn, `-reps:50`, the mean of the second pass,
-with the device in its sustained state ([GPU
-backends](gpu_backends.md#timing-on-devices)). A PVC tile runs at its power
-limit of 215 W, where its clock falls to 1100 to 1300 of 1600 MHz; one tile
-of a card ran with the other idle.
+Measured on PVC (Sunspot), MI300X, H100, GB300 and GH200 (JLSE) and MI300A
+(Tuolumne), with the field kernels of the library against the hand written
+array kernels they replaced (frozen in `backend/examples`, timed by
+`begauge` and `behyp`): both forms in turn, `-reps:50`, the mean of the
+second pass, with the device in its sustained state ([GPU
+backends](gpu_backends.md#timing-on-devices)). GB300 and GH200 ran 8 lanes
+with `simd:""` ([GPU backends](gpu_backends.md#gb300-and-gh200)). A PVC
+tile runs at its power limit of 215 W, where its clock falls to 1100 to
+1300 of 1600 MHz; one tile of a card ran with the other idle.
 
 ### Field code against the array kernels
 
 Time of the field code over the time of the array kernel, 32^4 on one
 device:
 
-| Kernel | PVC, SYCL | PVC, OpenMP offload | MI300X, HIP | MI300A, HIP | H100, nvcc | H100, clang CUDA |
-|---|---|---|---|---|---|---|
-| gauge action | 0.70 | 0.75 | 0.87 | 0.60 | 0.93 | 1.01 |
-| plaquettes | 0.66 | 0.67 | 1.01 | 0.71 | 0.95 | 1.01 |
-| gauge force | 0.71 | 0.71 | 0.47 | 0.47 | 0.50 | 0.58 |
-| norm2 of the momenta | 0.75 | 0.76 | 1.06 | 1.03 | 1.03 | 1.04 |
-| link update | 0.93 | 0.93 | 1.00 | 1.00 | 1.00 | 1.05 |
-| random momenta | 1.07 | 1.07 | 1.00 | 1.00 | 1.01 | 0.99 |
-| gaussian vectors | 1.00 | 0.96 | 1.01 | 0.99 | 0.99 | 0.96 |
-| HYP smear | 1.03 | 1.06 | 0.99 | 1.04 | 0.98 | 0.98 |
-| HYP force | 0.93 | 1.08 | 0.98 | 1.00 | 0.95 | 0.95 |
-| reunit | 0.95 | 0.89 | 0.67 | 0.19 | 0.68 | 0.65 |
+| Kernel | PVC, SYCL | PVC, OpenMP offload | MI300X, HIP | MI300A, HIP | H100, nvcc | H100, clang CUDA | GB300, nvcc | GH200, nvcc |
+|---|---|---|---|---|---|---|---|---|
+| gauge action | 0.70 | 0.69 | 0.86 | 0.59 | 0.93 | 1.00 | 0.83 | 0.82 |
+| plaquettes | 0.66 | 0.69 | 0.98 | 0.70 | 0.94 | 1.00 | 0.83 | 0.86 |
+| gauge force | 0.64 | 0.67 | 0.43 | 0.41 | 0.34 | 0.49 | 0.98 | 0.36 |
+| norm2 of the momenta | 0.75 | 0.76 | 1.02 | 0.97 | 1.00 | 1.01 | 1.58 | 1.01 |
+| link update | 0.92 | 0.93 | 1.00 | 1.00 | 1.00 | 1.06 | 0.96 | 1.00 |
+| random momenta | 1.07 | 1.06 | 0.97 | 0.99 | 1.01 | 0.99 | 1.00 | 1.01 |
+| gaussian vectors | 1.00 | 0.98 | 0.99 | 1.00 | 0.99 | 0.96 | 1.00 | 0.98 |
+| HYP smear | 1.04 | 1.07 | 0.97 | 0.95 | 0.90 | 0.91 | 0.84 | 0.92 |
+| HYP force | 0.92 | 1.06 | 0.98 | 0.98 | 0.86 | 0.87 | 0.81 | 0.85 |
+| reunit | 0.95 | 1.00 | 0.67 | 0.19 | 0.68 | 0.65 | 1.01 | 0.81 |
 
-The gauge force is in the order of forLinks ([Loops on the
-box](#loops-on-the-box)). The gauge action, plaquettes, norm2 and reunit
-were measured with a synchronous launch of siteRed, which waited 5 to 11 us
-per call more than the queued launch it has now: on MI300X norm2 took 1.01
-queued. The plaquettes on MI300X took 0.99 to 1.01 in seven runs and 1.31
-in one with slow calls in the library block.
+The gauge force runs in forLocal's order without a branch on the
+direction ([Loops on the box](#loops-on-the-box)). On MI300A the link
+update kernel, the same in both forms, takes about 0.63 or 0.84 ms per call
+within one run, and single runs at 32^4 gave 0.84 to 1.13. With OpenMP
+offload reunit takes 0.89 of the time of its array kernel at 32^4 with
+`IGC_DisableRecompilation=1`, and 1.00 without the variable, where IGC
+compiles it a second time.
 
 Field code, ms per call at 32^4 on one device:
 
-| Kernel | PVC, SYCL [ms] | PVC, OpenMP offload [ms] | MI300X, HIP [ms] | MI300A, HIP [ms] | H100, nvcc [ms] | H100, clang CUDA [ms] |
-|---|---|---|---|---|---|---|
-| gauge action | 2.201 | 2.265 | 0.766 | 0.944 | 0.627 | 0.584 |
-| gauge force | 5.850 | 5.812 | 2.207 | 2.773 | 1.968 | 1.725 |
-| link update | 1.805 | 1.774 | 0.574 | 0.811 | 0.590 | 0.620 |
-| HYP smear | 28.43 | 28.58 | 9.574 | 12.97 | 8.780 | 8.594 |
-| HYP force | 67.65 | 77.10 | 25.10 | 32.95 | 21.84 | 21.54 |
-| reunit | 1.835 | 1.881 | 0.524 | 0.637 | 0.559 | 0.566 |
+| Kernel | PVC, SYCL [ms] | PVC, OpenMP offload [ms] | MI300X, HIP [ms] | MI300A, HIP [ms] | H100, nvcc [ms] | H100, clang CUDA [ms] | GB300, nvcc [ms] | GH200, nvcc [ms] |
+|---|---|---|---|---|---|---|---|---|
+| gauge action | 2.185 | 2.315 | 0.760 | 0.958 | 0.622 | 0.580 | 2.908 | 0.479 |
+| gauge force | 5.234 | 5.505 | 2.047 | 2.362 | 1.333 | 1.459 | 15.03 | 1.269 |
+| link update | 1.789 | 1.792 | 0.578 | 0.843 | 0.589 | 0.623 | 6.424 | 0.495 |
+| HYP smear | 28.62 | 29.78 | 9.435 | 11.68 | 8.130 | 8.031 | 68.51 | 7.260 |
+| HYP force | 67.25 | 78.1 | 25.16 | 31.84 | 19.80 | 19.69 | 198.1 | 18.06 |
+| reunit | 1.83 | 1.906 | 0.524 | 0.653 | 0.561 | 0.570 | 7.221 | 0.512 |
 
 Against the limits:
 
 - H100 (nvcc and clang, ncu): the gauge action, plaquettes, link update,
   norm2 and the TAH kernel of the HYP force move their data at 82 to 93% of
-  the HBM peak of 3350 GB/s. The HYP smear levels and the force levels run
-  at 35 to 76% of it and at 19 to 38% of the FP64 peak, with 160 to 255
-  registers and 12 to 17% occupancy: neither limit. The gauge force in
-  forLocal's order reads 2.5 GB per call and runs at 26 to 31% of the FP64
-  peak.
-- PVC (SYCL), with every load counted: the gauge force and the HYP smear
-  load at about 120% and the HYP force at 97% of the HBM peak of a tile
-  (1640 GB/s), the loads above 100% served by the L2 cache; the link update
-  moves its data at 61%. The power limit holds the clock below its maximum.
+  the HBM peak of 3350 GB/s. Measured while four of them still had
+  branches, the HYP smear levels and the force levels ran at 35 to 76% of
+  it and at 19 to 38% of the FP64 peak, with 160 to 255 registers and 12 to
+  17% occupancy: neither limit. The gauge force with the branch and 18
+  products read 2.5 GB per call in forLocal's order and ran at 26 to 31% of
+  the FP64 peak.
+- PVC (SYCL), with every load counted: the gauge force in forLocal's order
+  with 18 products and the HYP smear load at about 120% and the HYP force
+  at 97% of the HBM peak of a tile (1640 GB/s), the loads above 100% served
+  by the L2 cache; the link update moves its data at 61%. The power limit
+  holds the clock below its maximum.
 - MI300A: the link update moves 1728 B per site at 2.23 TB/s at 32^4, 42% of
   the HBM peak and 60% of the triad of the device.
+- GB300 (nvcc and clang, Nsight Compute at 16^4): the kernels with products
+  run at 85 to 96% of the FP64 pipe, and field over array follows the FP64
+  instructions they issue ([Rules](#rules)). The gauge force issues 2108 per
+  link against 2201 and takes 0.98 of the time of the array kernel.
+- GH200 is bound by bandwidth (its kernels at 17 to 59% of the FP64 pipe).
+  The gauge force with the branch moved 1813 DRAM bytes per site at 16^4 in
+  forLocal's order, 3843 direction major, and the array kernel 4867.
+  setLinks before this work moved 726 MB in 218 us, 3.33 TB/s, the
+  bandwidth of the device.
 
 ### HYP kernel by kernel
 
-Time of the field kernel over the time of the array kernel, device time per
-call at 32^4 (unitrace on PVC, rocprofv3 on MI300X and MI300A, nsys on
-H100); level 1 of the array force is two kernels:
+Time of the field kernel over the time of the array kernel, median device
+time per launch at 32^4 (rocprofv3 on MI300X and MI300A, nsys on H100);
+level 1 of the array force is two kernels:
 
-| Kernel | PVC, SYCL | PVC, OpenMP offload | MI300X, HIP | MI300A, HIP | H100, nvcc | H100, clang CUDA |
-|---|---|---|---|---|---|---|
-| smear level 1 | 1.06 | 1.05 | 0.95 | 0.86 | 1.05 | 1.01 |
-| smear level 2 | 1.01 | 1.09 | 1.00 | 1.10 | 0.97 | 0.98 |
-| smear level 3 | 1.05 | 1.04 | 1.00 | 1.12 | 0.96 | 1.01 |
-| force level 3 | 0.83 | 0.88 | 0.89 | 0.80 | 0.92 | 0.90 |
-| force level 2 | 0.90 | 1.00 | 0.90 | 0.92 | 0.95 | 0.95 |
-| force level 1 | 0.88 | 1.15 | 1.10 | 1.07 | 1.03 | 1.00 |
-| force thin links | 1.21 | 1.05 | 0.91 | 1.01 | 0.92 | 0.94 |
-| force TAH | 0.89 | 0.91 | 1.17 | 1.04 | 0.66 | 0.78 |
-| smear, all levels | 1.04 | 1.07 | 0.99 | 1.04 | 0.99 | 1.00 |
-| force, all kernels | 0.94 | 1.07 | 0.99 | 1.01 | 0.96 | 0.96 |
+| Kernel | MI300X, HIP | MI300A, HIP | H100, nvcc | H100, clang CUDA |
+|---|---|---|---|---|
+| smear level 1 | 0.97 | | 1.05 | 1.01 |
+| smear level 2 | 0.99 | | 0.87 | 0.92 |
+| smear level 3 | 0.93 | | 0.90 | 0.89 |
+| force level 3 | 0.85 | | 0.92 | 0.90 |
+| force level 2 | 0.89 | | 0.97 | 0.97 |
+| force level 1 | 1.08 | | 0.85 | 0.83 |
+| force thin links | 0.90 | | 0.80 | 0.83 |
+| force TAH | 1.06 | | 0.66 | 0.78 |
+| smear, all levels | 0.97 | 0.93 | 0.92 | 0.93 |
+| force, all kernels | 0.98 | 0.98 | 0.86 | 0.87 |
 
-Every HYP kernel has one IGC compile attempt and no private memory on PVC;
-the force kernels of levels 3, 2 and 1 spill 512, 512 and 768 B per
-hardware thread with SYCL (the array kernels 2560 B in two of them) and
-none with OpenMP offload. On MI300A no field kernel holds private memory or
-spills vector registers.
+On PVC (unitrace) the four kernels without branches take 0.97 to 1.03 of
+their time with them. Every HYP kernel has one IGC compile attempt and no
+private memory there. With SYCL the force kernels of levels 3, 2 and 1
+spill 512, 512 and 768 B per hardware thread and the thin links 1280 B (the
+array kernels 2560 B in two of them); with OpenMP offload the thin links
+spill 896 B and the others none.
 
 ### Trajectories
 
-Time per trajectory over the time of the same program before this work,
-median of pairs run in turn, one device:
+Time per trajectory of the field code over the time of the same program
+before this work, pairs of runs in turn, one device:
 
 | Device, backend | staghmcgpu_sh 24^4 mixed | staghmcgpu_sh 24^4 double | eightFlavorSMGgpu, 24^4 on PVC, 16^3 x 32 elsewhere | staghmcgpu 24^4 |
 |---|---|---|---|---|
-| PVC, SYCL | 0.985 | 0.996 | 0.996 | 1.010 |
-| PVC, OpenMP offload | 1.017 | 1.012 | 1.018 | 0.991 |
-| MI300X, HIP | 0.962 | 0.982 | 0.964 | 0.967 |
-| MI300A, HIP | 0.970 | 0.986 | | |
-| H100, nvcc | 0.984 | 0.988 | 0.977 | 0.988 |
-| H100, clang CUDA | 1.012 | 1.005 | 1.004 | 1.006 |
+| PVC (one tile), SYCL | 0.969 | 0.984 | 0.952 | 0.962 |
+| PVC (one tile), OpenMP offload | 0.995 | 0.991 | 0.974 | 0.980 |
+| MI300X, HIP | 0.949 | 0.974 | 0.955 | 0.956 |
+| MI300A, HIP | 0.945, 0.956 | 0.980, 0.975 | 0.940, 0.955 | 0.926, 0.926 |
+| H100, nvcc | 0.931 | 0.950 | 0.950 | 0.957 |
+| H100, clang CUDA | 0.954 | 0.966 | 0.969 | 0.974 |
+| GB300, nvcc | 0.863 | 0.911 | 0.942 | 0.996 |
+| GH200, nvcc | 0.929 | 0.947 | 0.950 | 0.964 |
 
-These runs had the gauge force in the direction major order; forLocal's
-order takes 0.976 to 0.991 of their time on PVC and H100 and the same time
-on MI300X. The results agree with those before to rounding: H to 3e-12
-relative in double precision, plaquettes to 5e-15, the check files of
-`tests/extra/tstaghmc_sh` and `teightFlavorSMG` to 3.5e-13.
+MI300A gives its two passes; there `eightFlavorSMGgpu` and `staghmcgpu`
+(double precision; mixed 0.896 to 0.913) ran with the code before setLinks
+loaded from the array, a change that does not show in the time of setLinks
+on MI300A. GB300 with clang CUDA gives the ratios of nvcc within 0.001. On
+one PVC tile at 16^4, 24^4 and 32^4 the programs take 0.951 to 0.987 with
+SYCL and 0.974 to 1.008 with OpenMP offload, where `staghmcgpu_sh` takes
+1.004 to 1.008 at 16^4 and 32^4 ([The slower rows](#the-slower-rows)).
+
+On two devices: PVC 0.946 to 0.970 with SYCL and 0.968 to 1.003 with
+OpenMP offload (both tiles of a card, `staghmcgpu_sh` mixed and
+`eightFlavorSMGgpu` at 24^4 and 32^4), MI300X 0.964 (`staghmcgpu_sh`
+mixed) and 0.979 (`eightFlavorSMGgpu`), H100 0.951 and 0.964 with nvcc and
+0.968 and 0.977 with clang. On four MI300X 0.912 and 0.985, with 4.5%
+between the rounds of the first. On four MI300A, with the code before the
+change of setLinks, `staghmcgpu_sh` at 24^3 x 96 takes 0.973 to 0.991 and
+`eightFlavorSMGgpu` at 24^3 x 48 0.953 to 0.971.
+
+The results agree with those before to rounding: in double precision H to
+4e-12 relative and the plaquette to 4e-14, with mixed precision dH to
+2.1e-5, the check files of `tests/extra/tstaghmc_sh` and `teightFlavorSMG`
+to 3.5e-13.
 
 ### The slower rows
 
-- H100, clang, link update 1.05: `expUpdate` compiles to 224 registers, the
-  array kernel to 163, so an SM holds 2 blocks of 128 threads in place of
-  3. nvcc compiles both to 164 registers, and they take the same time.
-- H100, nvcc, plaquettes and gauge action at 24^4, 1.19 and 1.12 (0.95 and
-  0.93 at 32^4): the field kernels run one thread per site (2592 blocks of
+- H100, nvcc, plaquettes 1.180 and gauge action 1.106 at 24^4 (0.944 and
+  0.926 at 32^4): the field kernels run one thread per site (2592 blocks of
   128 threads, 168 registers), the array kernels 162 blocks whose threads
   loop over 16 sites (255 registers); the plaquette kernel took 210 against
-  180 us. 8 us per call of the rows were the wait of the synchronous launch
-  of siteRed. With clang the kernels take the same time.
-- PVC, random momenta, 1.07 to 1.10 at 24^4 and 32^4 on both backends: the
+  180 us. The queued siteRed moved the two rows by 0.01. With clang the
+  kernels take about the same time (1.035 and 1.014). On 2 H100 at 32^4,
+  with half the volume per device, the action takes 1.16 to 1.22 and the
+  plaquettes 1.19 to 1.24 with both compilers.
+- H100, clang, link update 1.050 and 1.057 at 24^4 and 32^4: `expUpdate`
+  compiles to 224 registers, the array kernel to 163, so an SM holds 2
+  blocks of 128 threads in place of 3, and the kernel takes 610 against 580
+  us at 32^4. nvcc compiles both to 164 registers, and they take the same
+  time. A register limit for this one kernel would be needed; `qexFor` sets
+  `__launch_bounds__(128)` only.
+- GB300, norm2 of the momenta 1.39 to 1.58 with nvcc (0.10 against 0.07 ms
+  per call at 24^4): the field kernel executes 112 FP64 instructions per
+  site, 36 DFMA, 36 DMUL and 40 DADD, against the 72 DFMA of the array
+  kernel, and GB300 is bound by FP64 instructions. QEX's `inorm2` of a
+  complex element computes |z|^2 = re re + im im first and then adds it to
+  the sum. Two multiply adds per element gave 76 instructions and 1.06 to
+  1.17; `inorm2` is generic, and that change moves every host sum in the
+  last bits.
+- PVC, random momenta 1.06 to 1.13 on one tile with both backends: the
   fill kernel has the instructions, the 68 to 69 loads, the 27 stores and
   the absence of spill of the array kernel, and takes 1168 against 1043 us
   (SYCL, 32^4). The order in which the threads take the lanes differs; the
   cause is open.
-- PVC, OpenMP offload, HYP smear 1.06 and force 1.08 (SYCL 1.03 and 0.93):
-  level 1 of the force as one kernel takes 1.15 of the array's two kernels
-  (397 loads against 228 and 118, no spill in either), level 2 of the smear
-  1.09. Level 1 split in two kernels took 4 to 7% less time for the whole
-  force in an earlier measurement.
-- MI300X, level 1 and TAH of the HYP force, 1.10 and 1.17 per kernel; the
-  force as a whole 0.99.
-- In the HMC programs every HYP smear follows a link update and exchanges
-  the halo of the box first: per call the smear took 1.03 to 1.07 of its
-  time before on one H100 or MI300X, 1.08 to 1.15 on two, and 1.08 to 1.13
-  on PVC, where `behyp` gives 0.98 to 1.07.
+- PVC, OpenMP offload, HYP smear 1.07 and force 1.06 at 32^4 (SYCL 1.04
+  and 0.92): with the branches level 1 of the force as one kernel took 1.15
+  of the array's two kernels (397 loads against 228 and 118, no spill in
+  either) and level 2 of the smear 1.09. Level 1 split in two kernels took
+  4 to 7% less time for the whole force in an earlier measurement. In
+  `staghmcgpu_sh` at 32^4 on one tile the HYP smear takes 1.10 and the
+  force 1.05 of their time before, 109 ms more per trajectory together,
+  and the gauge force 0.75, 65 ms less.
+- MI300X, HYP force at 32^4: level 1 1.08 and TAH 1.06 per kernel (1.02
+  and 0.97 at 24^4), the force as a whole 0.98. The code of the TAH kernel
+  did not change, and its time moved by 10% between two runs.
+- HYP smear inside the HMC programs: its timer also holds the two setLinks
+  launches after each smear, and the first call, which sets up the box
+  (before this work outside the timer). With setLinks through the views of
+  the box a call took 3.499 against 3.331 ms on one H100 with nvcc. With
+  setLinks from the array of the field ([Loops on the
+  box](#loops-on-the-box)) the smear per call takes 0.92 to 0.93 of its
+  time before on one H100 and 1.00 on two, 0.93 to 1.03 on one MI300X (the
+  runs before this work differ by 4% between jobs), and on MI300A the smear
+  with its two setLinks launches 0.91 to 0.93. On PVC the timer per
+  trajectory of `staghmcgpu_sh` at 32^4 takes 1.06 (SYCL) and 1.10 (OpenMP
+  offload) of its time before, where `behyp` gives 1.04 and 1.07.
 
 ### Rules
 
-- **The order of the sites** decides more than the text of a kernel ([Loops
-  on the box](#loops-on-the-box)). A field kernel takes over the launch of
-  the kernel it replaces, or a better one: range, order table, sub-group
-  size.
+- **The order of the sites** ([Loops on the box](#loops-on-the-box)): in
+  forLocal's order the directions of 16 lanes share the loads of their
+  neighbors in the caches: with one kernel text the gauge force at 32^4
+  took 1.97 ms in that order against 3.17 ms direction major on H100 with
+  nvcc. A field kernel takes over the launch of the kernel it replaces, or a
+  better one: range, order table, sub-group size.
+- **No branch on the field index** in a body of forBox or forLocal ([Loops
+  on the box](#loops-on-the-box)): take the directions by arithmetic,
+  `nu = k + ord(k >= mu)`. On GB300 the branch `if nu != mu` made the gauge
+  force 1.44 times the array kernel, 1.09 without it, and on H100 the four
+  HYP kernels without branches take 0.82 to 0.93 of their time with them.
+- **Copies from the array of the field** ([Loops on the
+  box](#loops-on-the-box)): a kernel that only copies local data reads
+  them from the array. Through the views of the box setLinks took 397.5
+  against 277.8 us per launch on H100 with nvcc.
 - **Fields of one allocation**, never arrays of views picked at run time
   ([Views](#views)): on PVC with OpenMP offload the gauge force of an early
   form went from 1.60 / 1.73 / 1.49 to 1.05 / 1.20 / 1.11 of the array
@@ -1502,10 +1700,13 @@ relative in double precision, plaquettes to 5e-15, the check files of
   they coalesce as on PVC ([GPU backends](gpu_backends.md#gb300-and-gh200)).
 - **FP64 instructions on GB300.** nvcc and clang fuse QEX's 3x3 products
   completely (90 DFMA and 18 DMUL, the 108 FP64 instructions of the array
-  form), and every kernel with products runs at 90 to 100% of the FP64
-  instruction limit, so field over array is the ratio of FP64 instruction
-  counts: `projectTAH` 164 against 131 per link, 1.25 to 1.28; `expAH` 965
-  against 990, 0.96 to 0.97.
+  form), and the kernels with products run at 85 to 96% of the FP64 pipe,
+  so field over array is the ratio of the FP64 instructions that the warps
+  issue. Per site (Nsight Compute, 16^4): the gauge force 8432 against 8804
+  and 0.979 to 0.984 of the time, the link update 3540 against 3648 and
+  0.958 to 0.965, norm2 112 against 72 and 1.35 to 1.58. A branch on the
+  field index raises the count of warp instructions above that of thread
+  instructions ([Loops on the box](#loops-on-the-box)).
 - Keep the code of a stencil direction in templates over small `gpuInline`
   procs. With the hops of the staggered operator as procs, clang merged the
   local and halo branches of a kernel and used four times the registers on
@@ -1536,7 +1737,9 @@ relative in double precision, plaquettes to 5e-15, the check files of
 
 ### Build time
 
-Nim phase of `staghmcgpu_sh`, one build at a time:
+Nim phase of `staghmcgpu_sh`, one build at a time, with the field code
+before the last changes to the gauge force, HYP and setLinks kernels (the
+sites built the code of this page several at a time):
 
 | Backend, host | before this work [s] | field code [s] |
 |---|---|---|
@@ -1548,11 +1751,12 @@ Nim phase of `staghmcgpu_sh`, one build at a time:
 | CPU backend (Crux, EPYC 7742) | 314 | 301 |
 
 The Nim phase peaks at 5.0 to 5.1 GB without `STATIC_UNROLL=1` and at 5.9
-to 6.0 GB with it (4.9 GB before). The device compile of the CUDA and HIP
-builds took the time it took before (160 to 175 s); the device builds of
-SYCL and OpenMP offload grew from 617 to 677 s and from 896 to 978 s. The
-kernel code in the program grew by 5.5 to 6.7% with HIP and shrank by 12 to
-13% with CUDA.
+to 6.0 GB with it (4.9 GB before); the code of this page, built 12 at a
+time on JLSE, peaks at 4.9 GB with nvcc and at 5.7 GB with HIP and with
+clang CUDA. The device compile of the CUDA and HIP builds takes the time
+it took before (160 to 175 s); the device builds of SYCL and OpenMP offload
+grew from 617 to 677 s and from 896 to 978 s. The kernel code in the
+program grew by 5.5 to 6.7% with HIP and shrank by 12 to 13% with CUDA.
 
 ## Validation
 
@@ -1571,8 +1775,15 @@ Before a new kernel goes to a device:
    and once with one lane per site (`vlen:1 simd:""` with CUDA), which takes
    the paths that only `V = 1` instantiates.
 4. Look in the generated C of each backend for OpenMP pragmas at file scope
-   (brace depth 0: a launch outside a proc), and in the kernels of CUDA and
-   HIP for calls of procs without `QEX_HD`.
+   (brace depth 0: a launch outside a proc), in the kernels of CUDA and
+   HIP for calls of procs without `QEX_HD`, and for a module variable that
+   a generated file uses without declaring it. Nim declares a variable of
+   another module in a file only for a use in Nim code, so a variable
+   named only inside an `emit` stays undeclared: a module whose only SYCL
+   launches were queued named the queue only in the emit of the launch,
+   and icpx stopped with "use of undeclared identifier
+   'gpuQ_u0__OOZbackendZsyclbe'". The queued launch of syclbe takes `addr
+   gpuQ` in Nim code for this.
 5. Run the programs that instantiate a changed generic kernel
    (`tests/extra/tstaghmc_sh`, `tests/extra/teightFlavorSMG`): a build
    alone does not show a call dropped under `when compiles`.
