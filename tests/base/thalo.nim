@@ -298,15 +298,14 @@ suite "Halo":
     layoutCase(lo.physGeom, 4)
 
   test "update and plaquette on ranks with an odd origin":
-    # Local extents 4,4,3,3 with lanes 2,2,1,1 (V = 4) on any rank count: the
-    # rank count splits t first, so from 2 ranks on a direction that is not
-    # vectorized has an odd local extent and half the ranks along it have an
-    # origin of odd parity, where the interior sites once went into the wrong
-    # half of the tables.
-    let ll = @[4,4,3,3]
-    let lat = latticeFromLocalLattice(ll, nRanks)
-    var rg = newSeq[int](4)
-    for d in 0..3: rg[d] = lat[d] div ll[d]
+    # Lanes 2,2,1,1 (V = 4). z and t have local extent 3 wherever the rank
+    # count along them is even and 6 elsewhere, which keeps the lattice even.
+    # From 2 ranks on, half the ranks along such a direction have an origin of
+    # odd parity, where the interior sites once went into the wrong half of
+    # the tables.
+    let rg = latticeFromLocalLattice(@[1,1,1,1], nRanks)  # ranks per direction
+    var lat = @[4*rg[0], 4*rg[1], 0, 0]
+    for d in 2..3: lat[d] = (if rg[d] mod 2 == 0: 3 else: 6)*rg[d]
     let lo2 = newLayout(lat, 4, rg, @[2,2,1,1])
     var g2 = newSeq[type(lo2.ColorMatrix(3))](4)
     for mu in 0..3: g2[mu] = lo2.ColorMatrix(3)
