@@ -9,7 +9,9 @@
 ##   S = c_p sum_P (1 - Re tr P/3) + c_a sum_P (1 - |tr P|^2/9)
 ##   F_mu(x) = TAH sum_P conj(c_p/3 + 2 c_a/9 tr P) P
 ## over the plaquettes P = U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+ and
-## U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu), nu != mu.
+## U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu), nu != mu.  With the
+## staples S, P = U_mu(x) S:
+##   F_mu(x) = TAH U_mu(x) sum_S conj(c_p/3 + 2 c_a/9 tr U_mu(x) S) S
 import qex
 import gauge
 import comms/[gather, halo, halogpu]
@@ -270,12 +272,13 @@ proc forceA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs; p: ptr Unc
       let en = b.nbrFwd(nu, e)
       let eb = b.nbrBck(nu, e)
       let ec = b.nbrBck(nu, em)
-      s := h[mu][e] * h[nu][em] * h[mu][en].adj * h[nu][e].adj  # U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
-      f += (cp + ca*trace(s).adj) * s
-      s := h[mu][e] * h[nu][ec].adj * h[mu][eb].adj * h[nu][eb]  # U_mu(x) U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
-      f += (cp + ca*trace(s).adj) * s
-    s.projectTAH f
-    pv[mu][e] -= t*s
+      s := h[nu][em] * h[mu][en].adj * h[nu][e].adj  # S = U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+
+      f += (cp + ca*dot(h[mu][e].adj, s).adj) * s  # tr U_mu(x) S = dot(U_mu(x)^+, S)
+      s := h[nu][ec].adj * h[mu][eb].adj * h[nu][eb]  # S = U_nu(x+mu-nu)^+ U_mu(x-nu)^+ U_nu(x-nu)
+      f += (cp + ca*dot(h[mu][e].adj, s).adj) * s
+    s := h[mu][e] * f
+    f.projectTAH s
+    pv[mu][e] -= t*f
   toc("done")
 
 proc expUpdate*[V: static int](g: var GpuGauge[V]; p: ptr UncheckedArray[float]; t: float) =
