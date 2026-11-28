@@ -918,7 +918,7 @@ suite "the box of a rank (comms/halogpu)":
       for lo in boxLayouts(nd):
         echo "lattice ", lo.physGeom, "  ranks ", lo.rankGeom, "  lanes ", lo.innerGeom, "  origin ", lo.coordmin
         check boxCheck(lo, false) == 0
-        when backendIsCpu:
+        when backendIsCpu and static(VLEN) > 1:  # siteBox takes SIMD sites
           check boxCheck(lo, true) == 0
 
   test "a box that would hold a site twice":
@@ -928,18 +928,19 @@ suite "the box of a rank (comms/halogpu)":
       let lo = newLayout(@[2, 4, 4, 4, 4*rg[4]], VLEN, rg, laneGeom(5))
       expect ValueError:
         discard laneBox(lo)
-      when backendIsCpu:
+      when backendIsCpu and static(VLEN) > 1:
         let hl = lo.makeHaloLayout(@[1, 1, 1, 1, 1], @[1, 1, 1, 1, 1])
         expect ValueError:
           discard siteBox(hl)
 
   test "siteBox takes a HaloLayout of width 1 and SIMD sites":
     when backendIsCpu:
-      let lo = boxLayouts(4)[0]
-      expect ValueError:
-        discard siteBox(lo.makeHaloLayout(@[2, 1, 1, 1], @[1, 1, 1, 1]))
-      expect ValueError:
-        discard siteBox(lo.makeHaloLayout(@[1, 1, 1, 1], @[0, 0, 0, 0]))
+      when static(VLEN) > 1:
+        let lo = boxLayouts(4)[0]
+        expect ValueError:
+          discard siteBox(lo.makeHaloLayout(@[2, 1, 1, 1], @[1, 1, 1, 1]))
+        expect ValueError:
+          discard siteBox(lo.makeHaloLayout(@[1, 1, 1, 1], @[0, 0, 0, 0]))
       let lo1 = newLayout(latticeFromLocalLattice(@[4, 4, 4, 4], nRanks), 1)
       check not compiles(siteBox(lo1.makeHaloLayout(@[1, 1, 1, 1], @[1, 1, 1, 1])))
 
