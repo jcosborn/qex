@@ -638,16 +638,16 @@ template forLinks*[V: static int](g: var GpuGauge[V]; mu, e: untyped; body: unty
 - SIMD sites: each site of `ord` (or each local site), then its `np`
   fields.
 - `forLinks(g, mu, e): body` of gaugeGpu runs body for the link of each
-  direction `mu` and local box site `e`, in kernels of sub-groups of 16,
-  with the halo of `g.u` current where the body reads it (x, x+-nu,
-  x+mu-nu). With lanes and a stale halo with sends it runs a kernel over the
-  `nin` lanes whose neighbors are local, which also stores the send slots of
-  the exchange, then the exchange, then the kernel over the other lanes;
-  otherwise `update`, then one kernel. The order is direction major. In the
-  CPU lane build its kernels give a host thread a contiguous range of
-  lanes, which can end inside the lanes of an outer site: two threads then
-  store lanes of one SIMD vector in forceA and ploop, and one store can be
-  lost.
+  direction `mu` and local box site `e`:
+
+  ```nim
+  g.update
+  forLocal(g.box, 4, mu, e): body
+  ```
+
+  The exchange of the halo comes first, then one kernel over the local
+  sites in the order of forLocal, the order of the HYP kernels. body may
+  read `g.u` at e, x+-nu and x+mu-nu.
 
 The gauge force of gaugeGpu:
 
@@ -693,6 +693,32 @@ forLinks(g, mu, si):
 The halo storage of both forms is in the layout of a link field (lanes:
 receive position p of the blocks; SIMD sites: halo site p div V, lane
 p mod V).
+
+**The order of the sites.** The text of a kernel decides less of its time
+than the order in which the threads take the sites. An earlier forLinks ran
+direction major: one direction of the links of all sites, then the next. In
+forLocal's order the four directions of a sub-group of 16 lanes run in
+consecutive sub-groups, and the links that one direction reads at the
+neighbors are still in the L2 cache when the next direction reads them. On
+H100 the gauge force at 32^4 read 9.8 GB per call from memory direction
+major and 2.5 GB in forLocal's order, with L2 hits of 28 to 31% against 65
+to 69%. The same kernel text, at 32^4 on one device:
+
+| Device, backend | direction major [ms per call] | forLocal's order [ms per call] | array kernel [ms per call] |
+|---|---|---|---|
+| PVC (one tile at 215 W), SYCL | 8.45 | 5.85 | 8.28 |
+| PVC (one tile at 215 W), OpenMP offload | 8.23 | 5.81 | 8.14 |
+| MI300A, HIP | 3.90 | 2.78 | 5.88 |
+| MI300X, HIP | 2.97 | 2.21 | 4.69 |
+| H100, nvcc | 3.17 | 1.97 | 3.90 |
+| H100, clang CUDA | 3.40 | 1.73 | 2.99 |
+
+In forLocal's order a trajectory of `staghmcgpu_sh` takes 0.982 to 0.991
+of its time in the direction major order on PVC with both backends on 1
+and 2 tiles, 0.988 (nvcc) and 0.976 (clang) on one H100, and the same time
+within 1% on 2 H100 and on MI300X. With SIMD sites on the CPU backend (EPYC 7742, 32
+ranks of 4 threads) the two orders take the same time within 2%; on one
+rank of 16 threads forLocal's order is 32% faster.
 
 **Sub-groups of 16.** Kernels that hold more than two matrices at a time
 launch with `onGpu(n, 16)`; forBox, forLocal and forLinks do. A sub-group
@@ -804,13 +830,17 @@ proc redot*(x: GpuField|GpuSubField; y: GpuField2|GpuSubField2): float
 
 `siteRed(x, e, ops): body` runs body at the sites of a field view or
 subset in one kernel, one lane per device thread; call it outside kernels
-and `threads:` blocks. Body gives the values of site `e` as an
-`array[N, float]`: their sums or maxima over the lanes of the site, with
-`simdSum` and `simdMax` (convert single precision with `float(...)`). Body
-may also write site `e` of fields, as a kernel statement does. The result
-combines the values over the sites and the ranks, component `c` with
-`ops[c]`. The force stats of hmcActionGpu, `f += ft` with the sums of
-|ft|^2 and |ft|^4 and the largest |ft|^2:
+and `threads:` blocks. The kernel is queued (`onGpuQueue`), and the read
+of the sums waits for it, so body names views and plain data and no
+`Field`. A synchronous launch followed by the read waits twice: on MI300X
+that cost 5 to 11 us per call, and the momentum norm took 1.07 of the time
+of its array kernel at 24^4 with it and 0.92 queued. Body gives the values
+of site `e` as an `array[N, float]`: their sums or maxima over the lanes
+of the site, with `simdSum` and `simdMax` (convert single precision with
+`float(...)`). Body may also write site `e` of fields, as a kernel
+statement does. The result combines the values over the sites and the
+ranks, component `c` with `ops[c]`. The force stats of hmcActionGpu,
+`f += ft` with the sums of |ft|^2 and |ft|^4 and the largest |ft|^2:
 
 ```nim
 let f = h.gg.linkField(h.f)
