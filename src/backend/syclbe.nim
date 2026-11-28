@@ -58,7 +58,10 @@ template gpuForAsync(i: untyped; n: SomeInteger; sub: untyped; body: untyped) =
   let gpuN = int(n)
   if gpuN > 0:
     let gpuM = csize_t((gpuN + gpuThreads - 1) div gpuThreads * gpuThreads)
-    {.emit: [gpuQ, ".parallel_for(sycl::nd_range<1>(sycl::range<1>(", gpuM, "), sycl::range<1>(", gpuThreads, ")), [=](sycl::nd_item<1> gpuIt)", gpuA, " {"].}
+    # the address taken in Nim code: Nim declares gpuQ in the module of a launch only
+    # for a use outside emits, and a module with queued launches alone has no other
+    let gpuQp = addr gpuQ
+    {.emit: [gpuQp, "->parallel_for(sycl::nd_range<1>(sycl::range<1>(", gpuM, "), sycl::range<1>(", gpuThreads, ")), [=](sycl::nd_item<1> gpuIt)", gpuA, " {"].}
     block:
       let i = int(gpuIt[])
       if i < gpuN:
