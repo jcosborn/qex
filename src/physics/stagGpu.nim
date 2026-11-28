@@ -997,6 +997,7 @@ proc setLinks*[V: static int; T](s: StagGpu[V,T]; g: var GpuGauge[V]; sg: ptr Un
   let n = g.n
   let b = g.box
   let h = g.halos
+  let u = g.u  # the local links from the array itself: nvcc loads through a view's address as from any memory
   let nl = s.nl
   let ne = s.ne
   let fn = s.nbr
@@ -1020,18 +1021,16 @@ proc setLinks*[V: static int; T](s: StagGpu[V,T]; g: var GpuGauge[V]; sg: ptr Un
   const L = siteLanes(V)
   forLinks(g, mu, si):
     let sj = b.nbrBck(mu, si)  # x-mu
-    let hv = h[mu]  # lane k < n at lo18(V, k) of hv.f, lane k >= n at lo18(V, k-n) of hv.h
-    let hf = cast[ptr UncheckedArray[float]](hv.f)
-    let hh = cast[ptr UncheckedArray[float]](hv.h)
+    let hh = cast[ptr UncheckedArray[float]](h[mu].h)  # lane k >= n of the box at lo18(V, k-n)
     for l in 0..<L:  # the lanes of si and of sj
       let k = L*si[] + l
       let kb = L*sj[] + l
       let ol = nl*mu*n + uo(V, k, nl)
       var x {.noInit.}: array[18, float]
-      mload(x, hf, lo18(V, k), V)
+      mload(x, u, 18*mu*n + lo18(V, k), V)
       let sf = sg[mu*n + k]
       put(lf, ol, V, x, sf, nl)
-      if kb < n: mload(x, hf, lo18(V, kb), V)
+      if kb < n: mload(x, u, 18*mu*n + lo18(V, kb), V)
       else: mload(x, hh, lo18(V, kb - n), V)
       let sb = sg[(4+mu)*n + k]
       if lb != nil:
