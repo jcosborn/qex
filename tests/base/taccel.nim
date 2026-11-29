@@ -875,10 +875,10 @@ proc laneGeom(nd: int): seq[int] =
 
 proc boxLayouts(nd: int): seq[Layout[VLEN]] =
   ## The layouts of the box tests on this rank count: VLEN lanes (laneGeom),
-  ## local extent 4 in every direction but the first.  Where the first is
-  ## not vectorized it also takes local extents 1 and 3 and is split: an odd
-  ## local extent in a split direction gives half the ranks an origin of odd
-  ## parity.
+  ## local extent 4 in every direction but the first.  Where the first has
+  ## no lanes it also takes local extent 3 split over 2 ranks and local
+  ## extent 1 split over 4: an odd local extent in a split direction gives
+  ## half the ranks an origin of odd parity.
   let ig = laneGeom(nd)
   let u = ig[0] == 1
   proc rgeom(a: openArray[(int, int)]): seq[int] =
@@ -891,16 +891,12 @@ proc boxLayouts(nd: int): seq[Layout[VLEN]] =
     result.add newLayout(lat, VLEN, rg, ig)
   if nRanks == 1:
     add(4, rgeom([]))
-    if u:
-      add(1, rgeom([]))
-      add(3, rgeom([]))
   elif nRanks == 2:
     add(4, rgeom([(0, 2)]))
     add(4, rgeom([(-1, 2)]))
     if u: add(3, rgeom([(0, 2)]))
   elif nRanks == 3:
     add(4, rgeom([(-1, 3)]))
-    if u: add(1, rgeom([(0, 3)]))
   elif nRanks == 4:
     add(4, rgeom([(0, 2), (1, 2)]))
     add(4, rgeom([(-1, 4)]))

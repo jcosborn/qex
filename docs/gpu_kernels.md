@@ -1395,8 +1395,9 @@ The CPU backend is the development platform and a target of its own.
   `actionA` was off by 5.0e-3 relative and its `forceA` by 0.596
   (|dF|^2/|F|^2), and `plaqSum` gave -0.978 against -28.906. The first
   solve of `bestagres` and of `staghmcgpu -check` ran past 600 s. Test new
-  code on such a layout; the box tests of taccel take local extents 1 and 3
-  in the first direction where it is not vectorized.
+  code on such a layout; the box tests of taccel take local extent 3 at 2
+  and 4 ranks and local extent 1 at 4 ranks, in the first direction where
+  it is not vectorized.
 - Every backend checks the rules of this page on captures and callees. A
   host pointer reached through plain data compiles here and fails on a
   device.
