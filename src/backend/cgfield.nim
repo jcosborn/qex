@@ -259,7 +259,11 @@ template siteRed*[N: static int](x: GpuField|GpuSubField; e: untyped; ops: array
 
 proc norm2*(x: GpuField|GpuSubField): float =
   ## outside kernels and threads blocks: |x|^2 over the sites and the ranks
-  siteRed(x, e, [roSum], [float(simdSum(norm2(x[e])))])[0]
+  let s = siteRed(x, e, [roSum]):
+    var t: evalType(norm2(x[e]))
+    inorm2(t, x[e])  # one multiply-add per real
+    [float(simdSum(t))]
+  s[0]
 
 proc redot*(x: GpuField|GpuSubField; y: GpuField2|GpuSubField2): float =
   ## outside kernels and threads blocks: Re (x, y) over the sites of x and

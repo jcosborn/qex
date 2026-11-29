@@ -23,4 +23,10 @@ suite "backend/cgfield without backend/accel":
     let v = 3.0*float(lo.physVol)
     check sums(lo) == [v, v, 3.0]
 
+  test "norm2 of a view of real sites":
+    when backendIsCpu:  # a device has no view of a real field
+      var a = lo.Real()
+      a := 2
+      check toGpu(a).norm2 == 4.0*float(lo.physVol)
+
 qexFinalize()
