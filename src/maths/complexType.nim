@@ -337,7 +337,11 @@ proc imsub*[R,X,Y:ComplexProxy](r: var R, x: X, y: Y) {.alwaysInline.} =
 template norm2*(r: auto, x: ComplexProxy2) =
   r = x.norm2
 template inorm2*(r: auto, x: ComplexProxy2) =
-  r += x.norm2
+  ## r += re^2; r += im^2: one multiply-add per part
+  mixin norm2
+  let t = x
+  r += norm2(t.re)
+  r += norm2(t.im)
 
 
 import simd
