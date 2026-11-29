@@ -89,6 +89,7 @@ liftBinaryInplace(assign)
 liftBinaryInplace(`+=`)
 liftBinaryInplace(`-=`)
 liftBinaryInplace(`*=`)
+liftBinaryInplace(inorm2)
 
 template f3(fn: untyped) =
   template fn*[R,X:SomeNumber,Y:AsNumber](r: R, x: X, y: Y) =
