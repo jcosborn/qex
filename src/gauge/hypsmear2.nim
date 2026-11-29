@@ -1,4 +1,4 @@
-import base, layout, gauge, hypsmear, comms/halo, bitops
+import base, layout, gauge, hypsmear, comms/halo
 import strformat
 getOptimPragmas()
 
@@ -57,31 +57,16 @@ proc init*[L,F,T,G](ht: var HypTemps[L,F,T], gf: G, comm: Comm) =
       ht.h1[mu][nu] = makeHalo(ht.hl, ht.l1[mu,nu])
       ht.h2[mu][nu] = makeHalo(ht.hl, ht.l2[mu,nu])
   toc "makeHalo"
-  const hmtype = 0
-  when hmtype == 0:
-    # every halo site, for simplicity: all steps of -1, 0, 1 per direction.
-    # The corners alone miss the sites at step 0 in a direction whose outer
-    # extent is 1.
-    var offsets = newSeq[array[4,int32]](0)
-    for a in -1'i32..1:
-      for b in -1'i32..1:
-        for c in -1'i32..1:
-          for d in -1'i32..1:
-            if a != 0 or b != 0 or c != 0 or d != 0: offsets.add [a,b,c,d]
-    ht.hm = ht.hl.haloMap(comm, offsets)
-  elif hmtype == 1:
-    var offsets = newSeq[array[4,int32]](0)
-    for k in 0..15:
-      var t = [1'i32,1,1,1]
-      for i in 0..<4:
-        if k.testBit i: t[i] = -1
-      if k != 0 and k != 15: offsets.add t
-      for mu in 0..<4:
-        if t[mu] == 1:
-          t[mu] = 0
-          offsets.add t
-          t[mu] = 1
-    ht.hm = ht.hl.haloMap(comm, offsets)
+  # every halo site, for simplicity: all steps of -1, 0, 1 per direction.
+  # The corners alone miss the sites at step 0 in a direction whose outer
+  # extent is 1.
+  var offsets = newSeq[array[4,int32]](0)
+  for a in -1'i32..1:
+    for b in -1'i32..1:
+      for c in -1'i32..1:
+        for d in -1'i32..1:
+          if a != 0 or b != 0 or c != 0 or d != 0: offsets.add [a,b,c,d]
+  ht.hm = ht.hl.haloMap(comm, offsets)
   toc "makeHaloMap"
 proc newHypTemps*[G](gf: G): auto =
   type
