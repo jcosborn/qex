@@ -107,10 +107,32 @@ proc gpuFills(R: typedesc): int =
   gpuFree(dp)
   g.free
 
+proc laneFills(R: typedesc): int =
+  ## gaussian of a field of SIMD sites of one lane against the host fill: 1
+  ## if they differ beyond rounding.  The fill kernel of the CPU backend
+  ## takes the lane of such a site, as `{}` of a Field does.
+  var r1 = l1.newRNGField(R, seed)
+  var g = newRngGpu(l1, l1.newRNGField(R, seed))
+  var m, mg = l1.ColorMatrix(3)
+  threads:
+    m.gaussian r1
+  let nb = sizeof(m[0])*l1.nSitesOuter
+  let dm = gpuMalloc(nb)
+  g.gaussian gpuFieldView(l1, typeof(m[0]), dm)
+  gpuMemCpyToCpu(addr mg[0], dm, nb)
+  var g0: R
+  if not near(mg, m, float(epsilon(typeof(gaussian(g0))))): inc result
+  gpuFree(dm)
+  g.free
+
 suite "RngGpu fills of field views":
   test "RngMilc6": check gpuFills(RngMilc6) == 0
   test "MRG32k3a": check gpuFills(MRG32k3a) == 0
   test "Philox4x64": check gpuFills(Philox4x64) == 0
   test "Threefry4x64": check gpuFills(Threefry4x64) == 0
+  test "SIMD sites of one lane":
+    when backendIsCpu:  # a device has every site as lanes
+      check laneFills(RngMilc6) == 0
+      check laneFills(MRG32k3a) == 0
 
 qexFinalize()

@@ -74,7 +74,10 @@ template `{}`*(x: GpuField; i: int): untyped =
   ## (the RNG fills, one generator per lane).  With SIMD sites on the CPU a
   ## store to it loads and stores the whole vector: a kernel that writes
   ## lanes gives the lanes of an outer site to one thread.
-  x[SiteV[1](i)]
+  when typeof(x).V == 1 and backendIsCpu and has(typeof(x).T, Simd):
+    x.p[][i][asSimd(0)]  # V = 1: x[SiteV[1](i)] is the SIMD site of one lane
+  else:
+    x[SiteV[1](i)]
 
 # After the [] of GpuFields and GpuField: a kernel of a generic proc expands
 # r.x[e] where the program instantiates it, and finds there only the []

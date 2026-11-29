@@ -280,7 +280,9 @@ themselves, and that form took the time of its array kernel on PVC.
 
 ### One lane
 
-`x{i}` of a `GpuField` is `x[SiteV[1](i)]`. With SIMD sites on the CPU it
+`x{i}` of a `GpuField` is lane `i` of the field: `x[SiteV[1](i)]`, and
+with the CPU backend on a layout of one lane, where that index is the
+whole SIMD site, lane 0 of the site. With SIMD sites on the CPU it
 is lane `i mod V` of the vector of outer site `i div V`, and a store to it
 loads the whole vector, replaces the lane and stores the vector. A kernel
 that writes lanes gives all lanes of an outer site to one host thread: two
@@ -1766,11 +1768,13 @@ program grew by 5.5 to 6.7% with HIP and shrank by 12 to 13% with CUDA.
 Before a new kernel goes to a device:
 
 1. Run it with the CPU backend at 1 and 2 ranks, with SIMD sites and lane
-   by lane (`-d:gpuSimd=false`); code that depends on the rank layout also
-   at 4 ranks on a grid split in two directions, and on a layout with a
-   vectorized split direction and one with an odd local extent in a split
-   direction that is not vectorized. `tests/base/tongpu` and
-   `tests/base/tgpumem` cover the construct, `tests/base/taccel` the box.
+   by lane (`-d:gpuSimd=false`), and once with one lane per site
+   (`vlen:1 simd:""`), where a site is a SIMD type of one lane; code that
+   depends on the rank layout also at 4 ranks on a grid split in two
+   directions, and on a layout with a vectorized split direction and one
+   with an odd local extent in a split direction that is not vectorized.
+   `tests/base/tongpu` and `tests/base/tgpumem` cover the construct,
+   `tests/base/taccel` the box.
 2. Make the test fail without the change it tests (a broken table entry, a
    missing `fill`, an exchange after the kernel) and see it fail.
 3. Run the Nim phase for each device backend on any machine:
