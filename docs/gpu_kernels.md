@@ -1478,7 +1478,7 @@ device:
 | gauge action | 0.70 | 0.69 | 0.86 | 0.59 | 0.93 | 1.00 | 0.83 | 0.82 |
 | plaquettes | 0.66 | 0.69 | 0.98 | 0.70 | 0.94 | 1.00 | 0.83 | 0.86 |
 | gauge force | 0.64 | 0.67 | 0.43 | 0.41 | 0.34 | 0.49 | 0.98 | 0.36 |
-| norm2 of the momenta | 0.75 | 0.76 | 1.02 | 0.97 | 1.00 | 1.01 | 1.58 | 1.01 |
+| norm2 of the momenta | 0.75 | 0.76 | 1.02 | 0.99 | 1.00 | 1.01 | 1.10 | 1.00 |
 | link update | 0.92 | 0.93 | 1.00 | 1.00 | 1.00 | 1.06 | 0.96 | 1.00 |
 | random momenta | 1.07 | 1.06 | 0.97 | 0.99 | 1.01 | 0.99 | 1.00 | 1.01 |
 | gaussian vectors | 1.00 | 0.98 | 0.99 | 1.00 | 0.99 | 0.96 | 1.00 | 0.98 |
@@ -1612,14 +1612,16 @@ to 3.5e-13.
   us at 32^4. nvcc compiles both to 164 registers, and they take the same
   time. A register limit for this one kernel would be needed; `qexFor` sets
   `__launch_bounds__(128)` only.
-- GB300, norm2 of the momenta 1.39 to 1.58 with nvcc (0.10 against 0.07 ms
-  per call at 24^4): the field kernel executes 112 FP64 instructions per
-  site, 36 DFMA, 36 DMUL and 40 DADD, against the 72 DFMA of the array
-  kernel, and GB300 is bound by FP64 instructions. QEX's `inorm2` of a
-  complex element computes |z|^2 = re re + im im first and then adds it to
-  the sum. Two multiply adds per element gave 76 instructions and 1.06 to
-  1.17; `inorm2` is generic, and that change moves every host sum in the
-  last bits.
+- GB300, norm2 of the momenta 1.07 to 1.10 with nvcc (0.073 against 0.068
+  ms per call at 24^4): the field kernel executes 76 FP64 instructions per
+  site against the 72 DFMA of the array kernel, and GB300 is bound by FP64
+  instructions. The 4 more are the sums of the 4 links of a site. The
+  reduction takes `inorm2` of the site, which adds the square of each real
+  to the sum of the site with one multiply add. With norm2 of each complex
+  element first (|z|^2 = re re + im im, then an add) the kernel had 112
+  instructions, 36 DFMA, 36 DMUL and 40 DADD, and took 1.37 to 1.58 of the
+  array kernel. The other devices are bound by memory and took the same
+  time with both forms.
 - PVC, random momenta 1.06 to 1.13 on one tile with both backends: the
   fill kernel has the instructions, the 68 to 69 loads, the 27 stores and
   the absence of spill of the array kernel, and takes 1168 against 1043 us
@@ -1704,7 +1706,7 @@ to 3.5e-13.
   so field over array is the ratio of the FP64 instructions that the warps
   issue. Per site (Nsight Compute, 16^4): the gauge force 8432 against 8804
   and 0.979 to 0.984 of the time, the link update 3540 against 3648 and
-  0.958 to 0.965, norm2 112 against 72 and 1.35 to 1.58. A branch on the
+  0.958 to 0.965, norm2 76 against 72 and 1.07 to 1.10. A branch on the
   field index raises the count of warp instructions above that of thread
   instructions ([Loops on the box](#loops-on-the-box)).
 - Keep the code of a stencil direction in templates over small `gpuInline`
