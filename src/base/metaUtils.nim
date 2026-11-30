@@ -684,14 +684,15 @@ proc callName(x: NimNode): NimNode =
   if x.kind in CallNodes: result = x[0]
   else: quit "callName: unknown kind (" & treeRepr(x) & ")\n" & repr(x)
 
+proc inSystem(impl: NimNode): bool {.compileTime.} =
+  ## whether impl is a routine of Nim's system modules
+  let f = bindSym("Exception").getImpl.lineInfoObj.filename
+  impl.lineInfoObj.filename.startsWith(f[0 ..< f.rfind('/')] & "/system")
+
 proc systemProc(impl: NimNode): bool {.compileTime.} =
   ## Under ARC/ORC typed bodies reach the system module's allocation code
   ## (outOfMemHook, rawWrite), which does not inline.
-  when defined(gcDestructors):
-    let f = bindSym("Exception").getImpl.lineInfoObj.filename
-    impl.lineInfoObj.filename.startsWith(f[0 ..< f.rfind('/')] & "/system")
-  else:
-    false
+  when defined(gcDestructors): impl.inSystem else: false
 
 proc namesParam(n: NimNode; names: seq[string]): bool =
   ## whether an emit in n holds C text with one of the names
@@ -739,12 +740,13 @@ proc callsProcs(n: NimNode): bool =
 proc copied(impl: NimNode): bool =
   ## whether inlineProcs copies the body of the routine impl into a kernel:
   ## calls through proc variables (outOfMemHook) stay calls, so do procs
-  ## marked for kernels (gpuInline, gpuCall of base/basicOps) and system
-  ## procs that call other procs or that a copy gets wrong.  System procs
-  ## that call only magics and C functions (min, max, abs of floats) are
-  ## copied: CUDA and HIP device code cannot call them.
+  ## marked for kernels (gpuInline, gpuCall of base/basicOps), system procs
+  ## that a copy gets wrong and, under ARC/ORC, system procs that call other
+  ## procs.  System procs that call only magics and C functions (min, max,
+  ## abs of floats) are copied: CUDA and HIP device code cannot call them.
   impl.kind in RoutineNodes and impl.isNotMagic and
-    not (impl.systemProc and (impl.body.callsProcs or impl.copyError != "")) and
+    not (impl.systemProc and impl.body.callsProcs) and
+    not (impl.inSystem and impl.copyError != "") and
     not impl.hasPragma(["gpuProc"]) and
     impl.body.kind!=nnkEmpty and
     impl.kind != nnkIteratorDef and
