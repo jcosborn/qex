@@ -175,8 +175,10 @@ proc actionA*[V: static int](g: var GpuGauge[V]; c: GaugeActionCoeffs): float =
         a += simdSum(t.re)
         q += simdSum(t.norm2)
     [a, q]
+  # 3 a0 - sum and 9 a0 - sum are exactly 0 on unit links.  a0 - sum/3 is
+  # a0 2^-54 there where the compiler fuses it: 3 fl(1/3) = 1 - 2^-54.
   let a0 = 6.0*float(g.lo.physVol)
-  c.plaq*(a0 - pl[0]/3.0) + c.adjplaq*(a0 - pl[1]/9.0)
+  c.plaq*(3.0*a0 - pl[0])/3.0 + c.adjplaq*(9.0*a0 - pl[1])/9.0
 
 proc plaq*[V: static int](g: var GpuGauge[V]): float =
   ## average Re tr P/3
