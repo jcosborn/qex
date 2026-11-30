@@ -9,7 +9,7 @@ include "../build/buildTasks.nims"
 const
   # Every gcc gets prefetchFlag; gcc 15 and later get all of gccFlag.
   prefetchFlag = "-fno-prefetch-loop-arrays"
-  gccFlag = prefetchFlag & " -fno-allow-store-data-races"
+  gccFlag = prefetchFlag & " -fno-allow-store-data-races -fno-tree-slp-vectorize"
   # Every clang gets fpFlag; clang 19 gets all of clangFlag.
   fpFlag = "-fno-omit-frame-pointer"
   clangFlag = fpFlag & " -fno-slp-vectorize"
