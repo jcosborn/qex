@@ -48,6 +48,13 @@ liftUnary(norm2)
 liftUnary(trace)
 liftUnary(`-`)
 
+template adj*(x: AsNumber): auto =
+  ## The adjoint of a real lane is its value.  The generic adj of
+  ## maths/types wraps a pointer to its argument, and the adjoint of a
+  ## complex number is a proc: such a wrapper of a part would point to a
+  ## local of that proc after it returned.
+  eval(x)
+
 template liftBinary(fn: untyped) =
   template fn*(x: AsNumber, y: SomeNumber): auto =
     mixin fn
