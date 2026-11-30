@@ -64,6 +64,7 @@ proc run =
   let dd = norm2(d - f)/norm2(f)
   let de = norm2(e - g)/norm2(g)
   echo "* projectU, projectUderiv(r, u, x, c), projectUderiv(r, x, c): ", [du, dd, de]
+  echo "  |.|^2 of the copies: ", [u.norm2, d.norm2, e.norm2], " of the calls: ", [v.norm2, f.norm2, g.norm2]
   doAssert du < 1e-20 and dd < 1e-20 and de < 1e-20
 
 run()

@@ -98,11 +98,14 @@ proc gpuFills(R: typedesc): int =
   g.download rd
   var g0: R
   let eps = float(epsilon(typeof(gaussian(g0))))
-  if not near(vg, v, eps): inc result
-  if not near(wg, w, eps): inc result
+  template differs(what: string) =
+    echo $R, ": ", what, " differs"
+    inc result
+  if not near(vg, v, eps): differs "gaussian"
+  if not near(wg, w, eps): differs "u1"
   for mu in 0..3:
-    if not near(pg[mu], p[mu], eps): inc result
-  if rd.s != rv.s: inc result
+    if not near(pg[mu], p[mu], eps): differs "randomTAH " & $mu
+  if rd.s != rv.s: differs "the generators"
   gpuFree(dv)
   gpuFree(dp)
   g.free
