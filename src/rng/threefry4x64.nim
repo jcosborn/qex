@@ -17,7 +17,7 @@ type
     ## The 20-round Threefry4x64 counter generator as a QEX RNG.
     ## Each four-word block supplies eight uint32 values to `next`.
     c,k,o: State
-    i: uint8
+    i: uint64  # a full word leaves no padding bytes: RNGFieldV stores the object as words
 
 template mix2(x0,x1:var uint64; rx:SomeInteger;
               z0,z1:var uint64; rz:SomeInteger):auto =
@@ -141,9 +141,9 @@ proc skip*(prn:var Threefry4x64, offset:uint64, base=0) =
   if base < 3:
     let
       q = (offset shl base) and 7
-      t = prn.i.uint64 + q
+      t = prn.i + q
       n = (offset shr (3-base)) + (t shr 3)
-    prn.i = uint8(t and 7)
+    prn.i = t and 7
     if n != 0:
       prn.incCounter n
       prn.encrypt

@@ -57,11 +57,16 @@ template checkSites(R: typedesc) =
   check sameGenerators(rv, r) == 0
   check sameGenerators(rv1, r1) == 0
 
+type Padded = object  # 9 bytes of numbers in 16
+  a: uint64
+  b: uint8
+
 suite "RNGFieldV sites":
   test "RngMilc6": checkSites(RngMilc6)
   test "MRG32k3a": checkSites(MRG32k3a)
   test "Philox4x64": checkSites(Philox4x64)
   test "Threefry4x64": checkSites(Threefry4x64)
+  test "no generator with padding bytes": check not compiles(rngWords(Padded))
 
 # RngGpu: the fill kernel gives field views at each lane, with QEX's site
 # fills, the numbers of the host fills of an RNGFieldV, and leaves the same

@@ -21,8 +21,21 @@ type
     l*: Layout[V]
     s*: seq[uint32]
 
+proc dataBytes(T: typedesc): int {.compileTime.} =
+  ## sizeof(T) without padding bytes
+  when T is object or T is tuple:
+    for x in default(T).fields: result += dataBytes(typeof(x))
+  elif T is array:
+    result = len(T)*dataBytes(typeof(default(T)[low(T)]))
+  else:
+    result = sizeof(T)
+
 template rngWords*(R: typedesc): int =
-  static: doAssert sizeof(R) mod sizeof(uint32) == 0
+  ## the 32-bit words of a generator R.  R has no padding bytes: a copy of
+  ## an object need not copy them, and rngStore stores every byte.
+  static:
+    doAssert sizeof(R) mod sizeof(uint32) == 0
+    doAssert dataBytes(R) == sizeof(R), $R & " has padding bytes"
   sizeof(R) div sizeof(uint32)
 
 template rngLoad*(s: ptr UncheckedArray[uint32]; V: static int; i: int; R: typedesc): untyped =

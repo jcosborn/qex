@@ -19,7 +19,7 @@ type
     ## Each four-word block supplies eight uint32 values to `next`.
     c,o: State
     k: Key
-    i: uint8
+    i: uint64  # a full word leaves no padding bytes: RNGFieldV stores the object as words
 
 const
   m0 = 0xD2E7470EE14C6C93u64
@@ -143,9 +143,9 @@ proc skip*(prn:var Philox4x64, offset:uint64, base=0) =
   if base < 3:
     let
       q = (offset shl base) and 7
-      t = prn.i.uint64 + q
+      t = prn.i + q
       n = (offset shr (3-base)) + (t shr 3)
-    prn.i = uint8(t and 7)
+    prn.i = t and 7
     if n != 0:
       prn.incCounter n
       prn.encrypt
