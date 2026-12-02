@@ -2424,7 +2424,9 @@ proc solveMB[V: static int](s: StagGpu[V,float]; x, b: openArray[ptr UncheckedAr
 proc solveM*[V: static int](s: StagGpu[V,float]; x,b: openArray[ptr UncheckedArray[float]]; m: openArray[float];
                             sp: var openArray[SolverParams]; ss: ptr StagGpu[V,float32] = nil; r2in = 1e-6;
                             full = false) =
-  ## The systems share the time; flops count each system's iterations as solveEE.
+  ## The systems share the time in proportion to their iterations, so each
+  ## that iterates records the rate of all, and in equal parts when none
+  ## iterates; flops count each system's iterations as solveEE.
   ## One system takes solveM of one, which records its own time and flops.
   if x.len == 1:
     s.solveM(x[0], b[0], m[0], sp[0], ss, r2in, full)
@@ -2436,10 +2438,13 @@ proc solveM*[V: static int](s: StagGpu[V,float]; x,b: openArray[ptr UncheckedArr
     s.solveMB(x,b,m,sp,ss,r2in,full,float64)
   else:
     s.solveMB(x,b,m,sp,ss,r2in,full,float32)
-  let secs = (epochTime() - t0)/float(sp.len)
+  let secs = epochTime() - t0
+  var n = 0
+  for i in 0..<sp.len: n += sp[i].iterations - its0[i]
   for i in 0..<sp.len:
-    sp[i].seconds += secs
-    sp[i].flops += float((2*8*72 + 60)*s.ne*(sp[i].iterations - its0[i]))
+    let k = sp[i].iterations - its0[i]
+    sp[i].seconds += (if n > 0: secs*float(k)/float(n) else: secs/float(sp.len))
+    sp[i].flops += float((2*8*72 + 60)*s.ne*k)
 
 proc outerB[V: static int; C: static int](s: StagGpu[V,float]; f: ptr UncheckedArray[float];
                                          x: array[C, ptr UncheckedArray[float]]; t: array[C, float];
