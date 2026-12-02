@@ -1,0 +1,481 @@
+Using Comm: QMP
+
+Start: 2026-12-02T20:58:30Z
+
+ ~~~~ Parallel information  ~~~~
+
+# ranks: 1
+# threads: 8
+                                .oooooo.      oooooooooooo ooooooo  ooooo                                
+                               d8P'  `Y8b     `888'     `8  `8888    d8'                                 
+                              888      888     888            Y888..8P                                   
+                              888      888     888oooo8        `8888'                                    
+                              888      888     888    "       .8PY888.                                   
+                              `88b    d88b     888       o   d8'  `888b                                  
+                               `Y8bood8P'Ybd' o888ooooood8 o888o  o88888o                                
+                                                                                                         
+                                                                                                         
+                                                                                                         
+ .oooooo..o     .                                            ooooo   ooooo ooo        ooooo   .oooooo.   
+d8P'    `Y8   .o8                                            `888'   `888' `88.       .888'  d8P'  `Y8b  
+Y88bo.      .o888oo  .oooo.    .oooooooo  .oooooooo           888     888   888b     d'888  888          
+ `"Y8888o.    888   `P  )88b  888' `88b  888' `88b            888ooooo888   8 Y88. .P  888  888          
+     `"Y88b   888    .oP"888  888   888  888   888            888     888   8  `888'   888  888          
+oo     .d8P   888 . d8(  888  `88bod8P'  `88bod8P'  .o.       888     888   8    Y     888  `88b    ooo  
+8""88888P'    "888" `Y888""8o `8oooooo.  `8oooooo.  Y8P      o888o   o888o o8o        o888o  `Y8bood8P'  
+                              d"     YD  d"     YD                                                       
+                              "Y88888P'  "Y88888P'                                                       
+                
+Quantum EXpressions (QEX) authors: James Osborn & Xiao-Yong Jin
+QEX Staggered HMC authors: James Osborn, Xiao-Yong Jin, Curtis Taylor Peterson, Anna Hasenfratz
+QEX GitHub: https://github.com/jcosborn/qex
+QEX Staggered HMC GitHub: https://github.com/ctpeterson/qex_staghmc 
+   
+
+ ~~~~ Command line options ~~~~
+
+start config: 0
+end config: 1
+save frequency: 0
+config. spacing: 1 trajs.
+XML file: tests/extra/teightFlavorSMG/reference_full_output/stag_pv_hmc_input_m0.xml
+
+ ~~~~ XML information ~~~~
+
+tau: 0.15
+multirate_scheme: nested
+g_steps: 2
+sg_steps: 1
+f_steps: 3
+pv_steps: 3
+gauge_int_alg: 2MN
+smeared_gauge_int_alg: 2MN
+ferm_int_alg: 2MN
+pv_int_alg: 2MN
+no_metropolis_until: 0
+start_config: 0
+start: cold
+rng_type: RngMilc6
+parallel_seed: 987654321
+serial_seed: 987654321
+Ns: 8
+Nt: 8
+num_Ns: 3
+num_Nt: 1
+bc: pppa
+gauge_act: adjoint
+beta: 6.0
+adj_fac: -0.25
+c1: 0.0
+sg_opt: 0
+smeared_gauge_act: adjoint
+sm_beta: 6.0
+sm_adj_fac: -0.25
+sm_c1: 0.0
+Nf: 2
+mass: 0.0
+preconditioner: hasenbusch
+mass_h: 0.3
+num_pv: 8
+mass_pv: 0.75
+gauge_smearing: nhyp
+matter_smearing: nhyp
+alpha_1: 0.4
+alpha_2: 0.5
+alpha_3: 0.5
+a_tol: 1e-24
+a_maxits: 10000
+f_tol: 1e-16
+f_maxits: 10000
+check_solvers: 0
+plaq_freq: 1
+plaq_verbose: true
+ploop_freq: 1
+rev_check_freq: 0
+Using Hasenbusch preconditioning with Hasenbusch mass = 0.3
+#physGeom:@[8, 8, 8, 8]
+#rankGeom:@[1, 1, 1, 1]
+#localGeom:@[8, 8, 8, 8]
+#innerGeom:@[2, 2, 2, 2]
+#outerGeom:@[4, 4, 4, 4]
+#innerGeom:@[2, 2, 2, 2]
+#outerGeom:@[4, 4, 4, 4]
+#innerCb: 0
+#innerCbDir: 0
+
+Using rectangle action with beta_F, beta_A/beta_F = 6.0, -0.25
+
+ ~~~~ Initialize gauge/RNG fields ~~~~
+
+#newRNGField lo:
+[1, 1, 1, 1]
+#physGeom:@[8, 8, 8, 8]
+#rankGeom:@[1, 1, 1, 1]
+#localGeom:@[8, 8, 8, 8]
+#innerGeom:@[1, 1, 1, 1]
+#outerGeom:@[8, 8, 8, 8]
+#innerGeom:@[1, 1, 1, 1]
+#outerGeom:@[8, 8, 8, 8]
+#innerCb: 0
+#innerCbDir: 0
+
+Smeared links will use nHYP-smearing with alpha1, alpha2, alpha3 = 0.4, 0.5, 0.5, 
+Staggered Dirac op. to use smeared gauge links
+
+~~~~ Integrator information ~~~~
+
+Omelyan2MN:dt^2{
+  (steps=3){
+    0: 0.1931833275037836 * Omelyan2MN:dt^2{
+        (steps=2){
+          0: 0.1931833275037836 * mdt
+          1: 0.5 * mdvAllfgaN[0]
+          2: 0.6136333449924328 * mdt{0}
+          3: 0.5 * mdvAllfgaN[0]{1}
+          4: 0.1931833275037836 * mdt{0}
+        }
+      }
+    1: 0.5 * mdvAllfgaN[1]
+    2: 0.6136333449924328 * Omelyan2MN{0}
+    3: 0.5 * mdvAllfgaN[1]{1}
+    4: 0.1931833275037836 * Omelyan2MN{0}
+  }
+}
+
+~~~~ Trajectory #: 0 1/1 ~~~~
+
+Generate momenta and save backup gauge field: 0.001524571000000002
+Smear gauge field for gauge sector 0.038125088
+Rephase: 0.0001764319999999903
+stagSolve: 14  0.001472s  25.24Gf/s  1.127e-30
+stagSolve: 14  0.001240s  29.96Gf/s  1.119e-30
+stagSolve: 14  0.001340s  27.74Gf/s  2.105e-31
+stagSolve: 14  0.001343s  27.66Gf/s  2.191e-31
+stagSolve: 14  0.001336s  27.82Gf/s  2.156e-31
+stagSolve: 14  0.001354s  27.44Gf/s  2.159e-31
+stagSolve: 14  0.001396s  26.63Gf/s  2.238e-31
+stagSolve: 14  0.001362s  27.28Gf/s  2.181e-31
+stagSolve: 14  0.001217s  30.54Gf/s  2.108e-31
+stagSolve: 14  0.001365s  27.22Gf/s  2.093e-31
+Generate fermion/boson fields: 0.019962277
+stagSolve: 14  0.001207s  30.79Gf/s  9.921e-32
+stagSolve: 28  0.002399s  29.98Gf/s  1.015e-31
+stagSolve: 14  0.001246s  29.83Gf/s  9.619e-32
+stagSolve: 28  0.002473s  29.08Gf/s  1.043e-31
+Calculate action: 0.066566734
+Beginning H: 73735.90165133207 Sg: 0.0, Ssg: 0.0, Sf: 73839.02349718192, Sf (indiv.): @[12610.82950705537, 12244.82425721394, 6079.149876932961, 6192.196638538429, 6153.69405238806, 6111.252256820794, 6138.347003188831, 6163.166860336871, 6025.752300687866, 6119.810744018796], T: -103.1218458498479
+Gauge field update: 0.001579086999999979
+Smear gauge field & prepare force proc. 3.93330000000025e-05
+Gauge field momentum update from unsmeared gauge sector: 0.003596081000000001
+Integrator update:  0.003719959999999994
+Gauge field update: 0.001530796000000001
+Smear gauge field & prepare force proc. 1.516000000006956e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004963364999999997
+Integrator update:  0.005048112999999993
+Gauge field update: 0.001530301000000012
+Smear gauge field & prepare force proc. 1.537999999995376e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003721882999999981
+Integrator update:  0.003825019000000013
+Gauge field update: 0.001530429
+Smear gauge field & prepare force proc. 1.702999999991794e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003691125000000017
+Integrator update:  0.003775238999999986
+Gauge field update: 0.001529396999999988
+Smear gauge field & prepare force proc. 0.01635305899999998
+Rephase: 0.0001724710000000074
+Rephase smeared links: 0.01662979199999998
+stagSolve: 24  0.002275s  27.25Gf/s  4.641e-17
+stagSolve: 27  0.003052s  22.75Gf/s  5.990e-17
+stagSolve: 24  0.001740s  35.62Gf/s  5.131e-17
+stagSolve: 27  0.001905s  36.44Gf/s  6.010e-17
+D app.: 3.579900000000302e-05
+D app.: 3.446300000001234e-05
+D app.: 3.415000000001056e-05
+D app.: 3.398099999998849e-05
+D app.: 3.403600000001505e-05
+D app.: 3.39390000000106e-05
+D app.: 3.458900000000154e-05
+D app.: 3.47180000000169e-05
+Dslash and outer product 0.01152435399999999
+Rephase: 0.0001644219999999974
+Rephase force/set BC's: 0.0002065599999999945
+Smeared matter force: 0.02387625799999998
+Multiply force by gauge link and project TA: 0.02406085199999999
+Full fermion/boson force calculation: 0.03563112099999999
+Gauge field momentum update from fermion/boson sector: 0.03574887799999998
+Integrator update:  0.05241905499999999
+Gauge field update: 0.001534175999999998
+Smear gauge field & prepare force proc. 2.035000000011333e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004883360000000003
+Integrator update:  0.004964479999999993
+Gauge field update: 0.001533143999999986
+Smear gauge field & prepare force proc. 1.547999999990113e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004821130999999979
+Integrator update:  0.004906682999999995
+Gauge field update: 0.001531368000000005
+Smear gauge field & prepare force proc. 1.477999999999202e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003625589999999984
+Integrator update:  0.003704970000000002
+Gauge field update: 0.001553288999999985
+Smear gauge field & prepare force proc. 1.634999999999831e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003734671999999994
+Integrator update:  0.003822922000000006
+Gauge field update: 0.001526654000000016
+Smear gauge field & prepare force proc. 0.01612166700000001
+Rephase: 0.0001741470000000134
+Rephase smeared links: 0.01640206900000002
+stagSolve: 27  0.002034s  34.13Gf/s  2.369e-17
+stagSolve: 33  0.002307s  36.54Gf/s  2.165e-17
+stagSolve: 27  0.001975s  35.15Gf/s  2.445e-17
+stagSolve: 33  0.002425s  34.77Gf/s  2.074e-17
+D app.: 3.551000000001636e-05
+D app.: 3.414200000001477e-05
+D app.: 3.425899999998094e-05
+D app.: 3.396599999999639e-05
+D app.: 3.405600000000453e-05
+D app.: 3.399000000003927e-05
+D app.: 3.443699999999827e-05
+D app.: 3.500600000000409e-05
+Dslash and outer product 0.01137060000000001
+Rephase: 0.0001635099999999778
+Rephase force/set BC's: 0.0002068500000000362
+Smeared matter force: 0.02467329200000001
+Multiply force by gauge link and project TA: 0.02483973
+Full fermion/boson force calculation: 0.03625554999999997
+Gauge field momentum update from fermion/boson sector: 0.03636084699999997
+Integrator update:  0.05282035499999999
+Gauge field update: 0.001534479000000033
+Smear gauge field & prepare force proc. 2.193000000039191e-06
+Gauge field momentum update from unsmeared gauge sector: 0.00609293700000002
+Integrator update:  0.006178506000000028
+Gauge field update: 0.001539442000000002
+Smear gauge field & prepare force proc. 1.326999999995415e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003680709999999976
+Integrator update:  0.00376477599999997
+Gauge field update: 0.001533802000000029
+Smear gauge field & prepare force proc. 1.318999999999626e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004180666
+Integrator update:  0.004264559999999973
+Gauge field update: 0.00153008299999996
+Smear gauge field & prepare force proc. 1.444999999988816e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004577306000000003
+Integrator update:  0.00466029699999998
+Gauge field update: 0.001530456000000013
+Smear gauge field & prepare force proc. 1.489999999992886e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004779319999999976
+Integrator update:  0.004882386000000016
+Gauge field update: 0.001531852999999972
+Smear gauge field & prepare force proc. 1.529000000000114e-06
+Gauge field momentum update from unsmeared gauge sector: 0.006198044000000014
+Integrator update:  0.006284113999999952
+Gauge field update: 0.001531037000000013
+Smear gauge field & prepare force proc. 1.466000000005518e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003543459000000027
+Integrator update:  0.003637671999999981
+Gauge field update: 0.001531549000000021
+Smear gauge field & prepare force proc. 1.287000000016469e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003641718000000016
+Integrator update:  0.003724475000000005
+Gauge field update: 0.001530867999999963
+Smear gauge field & prepare force proc. 0.01653778299999997
+Rephase: 0.0001739590000000013
+Rephase smeared links: 0.01681439499999998
+stagSolve: 27  0.001980s  35.07Gf/s  8.678e-17
+stagSolve: 34  0.002364s  36.71Gf/s  2.801e-17
+stagSolve: 27  0.001993s  34.83Gf/s  8.851e-17
+stagSolve: 34  0.002376s  36.53Gf/s  2.549e-17
+D app.: 3.525200000004114e-05
+D app.: 3.459000000000101e-05
+D app.: 3.445800000001498e-05
+D app.: 3.476000000002255e-05
+D app.: 3.435899999998382e-05
+D app.: 3.397999999998902e-05
+D app.: 3.480499999997111e-05
+D app.: 3.415400000000846e-05
+Dslash and outer product 0.01135662300000001
+Rephase: 0.0001634090000000032
+Rephase force/set BC's: 0.0007082680000000119
+Smeared matter force: 0.02420980300000003
+Multiply force by gauge link and project TA: 0.02437410800000001
+Full fermion/boson force calculation: 0.03577633499999999
+Gauge field momentum update from fermion/boson sector: 0.035896545
+Integrator update:  0.05275205299999997
+Gauge field update: 0.001532759999999966
+Smear gauge field & prepare force proc. 2.12700000001842e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004159634000000023
+Integrator update:  0.004236689999999987
+Gauge field update: 0.001530008999999999
+Smear gauge field & prepare force proc. 1.639999999969444e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004659248000000005
+Integrator update:  0.004741953999999993
+Gauge field update: 0.00153395700000003
+Smear gauge field & prepare force proc. 1.396000000042363e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004719121999999965
+Integrator update:  0.004804887000000035
+Gauge field update: 0.001529272000000026
+Smear gauge field & prepare force proc. 1.417000000003554e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003732756000000004
+Integrator update:  0.003833146000000009
+Gauge field update: 0.001530283999999993
+Smear gauge field & prepare force proc. 0.01698677800000004
+Rephase: 0.002352445999999953
+Rephase smeared links: 0.01944921900000002
+stagSolve: 28  0.002025s  35.51Gf/s  7.819e-17
+stagSolve: 35  0.002381s  37.50Gf/s  6.822e-17
+stagSolve: 28  0.001961s  36.68Gf/s  9.176e-17
+stagSolve: 35  0.002361s  37.81Gf/s  4.791e-17
+D app.: 3.539099999999573e-05
+D app.: 3.40129999999994e-05
+D app.: 3.456200000001575e-05
+D app.: 3.488200000001385e-05
+D app.: 3.462999999997995e-05
+D app.: 3.432400000003e-05
+D app.: 3.430199999998607e-05
+D app.: 3.450899999996038e-05
+Dslash and outer product 0.01121076600000004
+Rephase: 0.0001643549999999494
+Rephase force/set BC's: 0.0002059809999999662
+Smeared matter force: 0.02384522
+Multiply force by gauge link and project TA: 0.02401216899999997
+Full fermion/boson force calculation: 0.03526964599999999
+Gauge field momentum update from fermion/boson sector: 0.03539316299999995
+Integrator update:  0.054883289
+Gauge field update: 0.001532052000000006
+Smear gauge field & prepare force proc. 2.306000000007469e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004187942
+Integrator update:  0.004266985999999973
+Gauge field update: 0.001528721000000011
+Smear gauge field & prepare force proc. 1.519999999977095e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004686701999999987
+Integrator update:  0.004770537000000019
+Gauge field update: 0.00153136399999998
+Smear gauge field & prepare force proc. 1.512999999953024e-06
+Gauge field momentum update from unsmeared gauge sector: 0.005259719000000052
+Integrator update:  0.005347824999999973
+Gauge field update: 0.001530839000000006
+Smear gauge field & prepare force proc. 1.440000000019204e-06
+Gauge field momentum update from unsmeared gauge sector: 0.003668191999999959
+Integrator update:  0.003750389000000021
+Gauge field update: 0.001531082999999989
+Smear gauge field & prepare force proc. 1.4569999999825e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004637622000000063
+Integrator update:  0.004723885000000039
+Gauge field update: 0.001533019000000024
+Smear gauge field & prepare force proc. 1.362999999976466e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004592433000000007
+Integrator update:  0.004674956000000008
+Gauge field update: 0.00153175300000008
+Smear gauge field & prepare force proc. 1.514000000035765e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004613344999999991
+Integrator update:  0.004718840999999974
+Gauge field update: 0.001532633000000061
+Smear gauge field & prepare force proc. 2.110999999915819e-06
+Gauge field momentum update from unsmeared gauge sector: 0.00420793400000008
+Integrator update:  0.00429348499999993
+Gauge field update: 0.001531913999999968
+Smear gauge field & prepare force proc. 0.01460999500000004
+Rephase: 0.0001740169999999708
+Rephase smeared links: 0.014889402
+stagSolve: 30  0.002157s  35.65Gf/s  9.980e-17
+stagSolve: 38  0.002550s  37.93Gf/s  8.852e-17
+stagSolve: 31  0.002136s  37.15Gf/s  3.180e-17
+stagSolve: 36  0.002418s  37.95Gf/s  8.304e-17
+D app.: 3.52299999999417e-05
+D app.: 3.364900000002446e-05
+D app.: 3.451200000004206e-05
+D app.: 3.448600000000024e-05
+D app.: 3.414299999993098e-05
+D app.: 3.441699999995329e-05
+D app.: 3.452100000000957e-05
+D app.: 3.41010000000086e-05
+Dslash and outer product 0.01177841099999999
+Rephase: 0.0001633719999999395
+Rephase force/set BC's: 0.0002056369999999808
+Smeared matter force: 0.02462263099999995
+Multiply force by gauge link and project TA: 0.02478847399999995
+Full fermion/boson force calculation: 0.03661265300000005
+Gauge field momentum update from fermion/boson sector: 0.03671644600000001
+Integrator update:  0.05164861900000006
+Gauge field update: 0.00153331499999998
+Smear gauge field & prepare force proc. 2.250999999953152e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004689684000000027
+Integrator update:  0.004769530999999994
+Gauge field update: 0.001529924999999932
+Smear gauge field & prepare force proc. 1.826999999954282e-06
+Gauge field momentum update from unsmeared gauge sector: 0.005299779000000004
+Integrator update:  0.005390679999999981
+Gauge field update: 0.001532069999999996
+Smear gauge field & prepare force proc. 1.487000000022221e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004624163999999986
+Integrator update:  0.00470749199999998
+Gauge field update: 0.001529388999999992
+Smear gauge field & prepare force proc. 1.601000000017727e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004629107999999937
+Integrator update:  0.004730758000000002
+Gauge field update: 0.001535017999999999
+Smear gauge field & prepare force proc. 0.01644615799999993
+Rephase: 0.000173407999999986
+Rephase smeared links: 0.01672315800000002
+stagSolve: 32  0.002283s  35.85Gf/s  2.543e-17
+stagSolve: 40  0.002650s  38.37Gf/s  2.882e-17
+stagSolve: 32  0.002179s  37.56Gf/s  2.714e-17
+stagSolve: 40  0.002638s  38.55Gf/s  2.671e-17
+D app.: 3.52590000000097e-05
+D app.: 3.383300000003864e-05
+D app.: 3.746599999998601e-05
+D app.: 3.409099999995835e-05
+D app.: 3.435200000001526e-05
+D app.: 3.444299999999512e-05
+D app.: 3.404699999998151e-05
+D app.: 3.485400000002858e-05
+Dslash and outer product 0.01274680799999994
+Rephase: 0.0001786329999999836
+Rephase force/set BC's: 0.0002191959999999771
+Smeared matter force: 0.02407476099999994
+Multiply force by gauge link and project TA: 0.024243036
+Full fermion/boson force calculation: 0.03703539499999997
+Gauge field momentum update from fermion/boson sector: 0.03716364699999997
+Integrator update:  0.05392888699999998
+Gauge field update: 0.001533718000000017
+Smear gauge field & prepare force proc. 2.115000000024736e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004149394000000028
+Integrator update:  0.004224465000000066
+Gauge field update: 0.001531371999999975
+Smear gauge field & prepare force proc. 1.433999999966851e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004667155000000034
+Integrator update:  0.004767155000000023
+Gauge field update: 0.00153128300000005
+Smear gauge field & prepare force proc. 1.342000000015275e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004695462000000039
+Integrator update:  0.004776606999999933
+Gauge field update: 0.001530621999999981
+Smear gauge field & prepare force proc. 1.609999999985234e-06
+Gauge field momentum update from unsmeared gauge sector: 0.004816219000000066
+Integrator update:  0.004900609
+Gauge field update: 0.001532181999999938
+Smear gauge field for gauge sector 0.01677732100000007
+Rephase: 0.0001731680000000013
+stagSolve: 48  0.003230s  37.63Gf/s  3.990e-25
+stagSolve: 114  0.007287s  39.16Gf/s  6.467e-25
+stagSolve: 48  0.003185s  38.17Gf/s  3.970e-25
+stagSolve: 114  0.007268s  39.27Gf/s  5.874e-25
+Calculate action: 0.03898520500000002
+Ending H: 73735.84651002663 Sg: 8372.938293698448, Ssg: 0.0, Sf: 73752.31519901483, Sf (indiv.): @[12619.72986317071, 12293.37780598707, 6055.469598055151, 6187.818938889049, 6145.582190947813, 6095.088779497233, 6125.89642559072, 6132.470087839947, 6006.584842648049, 6090.296666389088], T: -8389.406982686647
+dg, dsg, d(t + g), df2, df2 (indiv.): 8372.938293698448, 0.0, 86.65315686164831, -86.70829816708283, @[8.900356115338582, 48.55354877313584, -23.68027887781045, -4.377699649380702, -8.111861440247594, -16.16347732356098, -12.45057759811061, -30.69677249692359, -19.16745803981757, -29.51407762970757]
+ACCEPT: dH: -0.05514130543451756  exp(-dH): 1.056689920154726  r: 0.06697195768356323
+unitary deviation avg: 3.904697514082433e-16 max: 1.113687769346897e-15
+new unitary deviation avg: 2.33550808986393e-16 max: 7.333448554256768e-16
+MEASplaq ss: 0.8930841389732145  st: 0.8938231731575734  tot: 0.893453656065394
+MEASplaq 0-dir even/odd: 0.894513477893505 0.893208886633956
+MEASplaq 1-dir even/odd: 0.8941283425391601 0.8927609269281288
+MEASplaq 2-dir even/odd: 0.8924541155012596 0.8929171527119969
+MEASplaq 3-dir even/odd: 0.8936629160201544 0.8939834302949929
+MEASploop spatial: 0.7880350208475331 0.0002682539897742979 temporal: 0.8020561765072314 0.001097175861551245
+
+Total time for config. #0 1/1: 0.6618375679999999
+
+Total time for config. #0: 0.6618558160000001
+
+End: 2026-12-02T20:58:30Z
+
+[0.719 s] Total time (Init - Finalize): 0.719486697 seconds.
