@@ -177,12 +177,17 @@ proc gaussian*(prn: var RngMilcV6): float32 {.gpuCall.} =
   ## Gaussian normal deviate
   ## Probability distribution exp( -x\*x/2 ), so < x^2 > = 1
   const TINY = 9.999999999999999e-308
+  # The draw is r cos(p) rounded to float32.  Inlined into double arithmetic,
+  # clang 23 and 24 with -ffast-math drop that rounding where they may
+  # contract, and the draws change in the 8th digit: no contraction in here.
+  {.emit: "{\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif".}
   var v = float prn.uniform
   #while v == 0.0:
   #  v = prn.uniform
   var p = prn.uniform * 2.0 * PI
   var r = sqrt(-2.0 * ln(v+TINY))
   result = r * cos(p)
+  {.emit: "}".}
 
 proc gaussian*(prn: var RngFuel): float32 =
   ## Gaussian normal deviate
