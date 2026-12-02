@@ -8,7 +8,10 @@
 ## with fixed order and exact dot products.  solveM records the residual it
 ## reaches, which the CPU one matches, leaves the source unchanged, stops
 ## within maxits at a residual above the request when maxits is too small,
-## and gives x = 0 for b = 0.  Exits with 1 if a check fails.
+## and gives x = 0 for b = 0.  With m = 0 and a source on the even sites it
+## gives x_e = 4 A^-1 b_e and x_o = -D_oe x_e/2, the system with the mass 1
+## on the odd rows, whose x_o the CPU stag.solve matches.  Exits with 1 if a
+## check fails.
 ##   -lat: lattice (default 4^4 per rank), -reals: links of 18 or 12 reals,
 ##   -ipc:0 MPI for peers on the node too, -split: second hop split around
 ##   the exchange, 1, 0, -1 with off-node neighbors, -verb: verbosity;
@@ -250,7 +253,8 @@ proc newSrc(scale: float; full: bool; odd = false): Src =
   result.full = full
 
 proc resid(x: ptr UncheckedArray[float]; b: Src; m: float): tuple[r2, x2b2: float] =
-  ## |b - M x|^2/|b|^2 by stag.D, b_o = 0 unless full; |M x|^2 for b = 0
+  ## |b - M x|^2/|b|^2 by stag.D, b_o = 0 unless full; |M x|^2 for b = 0.
+  ## For m = 0 the odd rows of solveM: x_o + D_oe x_e/2.
   var hx, hb, r = lo.ColorVector()
   gpuMemCpyToCpu(addr hx[0], x, n6*sizeof(float))
   copyMem(addr hb[0], unsafeAddr b.h[0], n6*sizeof(float))
@@ -261,6 +265,10 @@ proc resid(x: ptr UncheckedArray[float]; b: Src; m: float): tuple[r2, x2b2: floa
     s.D(r, hx, m)
     threadBarrier()
     r := hb - r
+    if m == 0:
+      threadBarrier()
+      r.odd -= hx
+      threadBarrier()
     let t = r.norm2
     let u = hb.norm2
     let v = hx.norm2
@@ -286,7 +294,7 @@ proc actualM(x: ptr UncheckedArray[float]; b: Src; m: float): float =
   let src = b.d
   let full = b.full
   let ne = 6*sd.ne
-  sd.applyMfull(r,x,m)
+  sd.applyMfull(r,x,m,oddMass(m))
   onGpu(n6):
     for i in gpuRange(n6): r[i] = (if full or i < ne: src[i] else: 0.0) - r[i]
   let rr = sd.norm2(r)
@@ -297,7 +305,9 @@ proc actualM(x: ptr UncheckedArray[float]; b: Src; m: float): float =
 proc compare(label: string; x: ptr UncheckedArray[float]; b: Src; m, r2req, gpuRefLimit: float; mixed: bool) =
   ## M is normal with sigma_min >= |m|. The residual limits of the two
   ## solutions give their distance bound by the triangle inequality.
-  var hb, xc, xg, r = lo.ColorVector()
+  ## For m = 0 the bound holds for M of the distance of the odd parts, the
+  ## x_o of M^-1 b: stag.solve gives x_e = 0, solveM 4 A^-1 b_e.
+  var hb, xc, xg, r, d = lo.ColorVector()
   copyMem(addr hb[0], unsafeAddr b.h[0], n6*sizeof(float))
   gpuMemCpyToCpu(addr xg[0], x, n6*sizeof(float))
   threads:
@@ -317,14 +327,24 @@ proc compare(label: string; x: ptr UncheckedArray[float]; b: Src; m, r2req, gpuR
     let rr = r.norm2
     let b2 = hb.norm2
     r := xg - xc
-    let d2 = r.norm2
+    var d2 = 0.0
+    if m == 0:
+      threadBarrier()
+      r.even := 0
+      threadBarrier()
+      s.D(d, r, m)
+      threadBarrier()
+      d2 = d.even.norm2
+    else: d2 = r.norm2
     threadMaster:
       bb = b2
       r2 = if b2 > 0: rr/b2 else: rr
       dx = if b2 > 0: d2/b2 else: d2
   let dxLimit = (sqrt(r2req)+sqrt(gpuRefLimit))^2
-  let ok = r2 <= 1.001*r2req and m*m*dx <= 1.001*dxLimit and sp.calls == 1 and sp.iterations <= big and sp.r2.mean <= r2req
-  echo &"{label:<28} production its {sp.iterations:5}  |b-Mx|^2/|b|^2 {r2:9.3e}  |xg-xc|^2/|b|^2 {dx:9.3e}",
+  let dm = if m == 0: dx else: m*m*dx
+  let ok = r2 <= 1.001*r2req and dm <= 1.001*dxLimit and sp.calls == 1 and sp.iterations <= big and sp.r2.mean <= r2req
+  let dn = if m == 0: "|M(xg-xc)|^2/|b|^2" else: "|xg-xc|^2/|b|^2"
+  echo &"{label:<28} production its {sp.iterations:5}  |b-Mx|^2/|b|^2 {r2:9.3e}  {dn} {dx:9.3e}",
        if ok: "  ok" else: "  FAILED"
   if not ok: inc fails
 
@@ -362,9 +382,9 @@ proc solveOne(label: string; m, r2req: float; maxits: int; full, mixed: bool; sc
   gpuFree(x)
   gpuFree(b.d)
 
-proc solveMany(label: string; ns: int; full, mixed: bool; r2in = innerReq) =
+proc solveMany(label: string; ns: int; full, mixed: bool; r2in = innerReq; zero: seq[int] = @[]) =
   ## ns systems of different masses and requests, system 3 with 5
-  ## iterations only, system 5 with b = 0
+  ## iterations only, system 5 with b = 0, the systems zero with m = 0
   const masses = [0.1, -0.02, 0.05, 0.01, -0.2, 0.03, 0.005, 0.07, -0.04]
   const requests = [1e-12, 1e-10, 1e-14, 1e-12, 1e-16, 1e-12, 1e-20, 1e-12, 1e-14]
   var ms, rq = newSeq[float](ns)
@@ -372,7 +392,7 @@ proc solveMany(label: string; ns: int; full, mixed: bool; r2in = innerReq) =
   var xs, bd: seq[ptr UncheckedArray[float]]
   var sps = newSeq[SolverParams](ns)
   for j in 0..<ns:
-    ms[j] = masses[j mod masses.len]*(1.0+0.03*float(j div masses.len))
+    ms[j] = if j in zero: 0.0 else: masses[j mod masses.len]*(1.0+0.03*float(j div masses.len))
     rq[j] = requests[j mod requests.len]
     bs.add newSrc(if j == 5: 0.0 else: 1.0, full)
     bd.add bs[j].d
@@ -486,6 +506,12 @@ for fixed in [true, false]:
       solveOne(&"{f} {p} {e} zero", 0.01, 1e-12, big, full, mixed, 0.0)
       for ns in [2, nBatch, nBatch + 1, 2*nBatch + 1]:
         solveMany(&"{f} {p} {e} batch", ns, full, mixed)
+      if not full:  # m = 0 takes sources on the even sites
+        for rq in [1e-12, 1e-16]: solveOne(&"{f} {p} {e} massless", 0.0, rq, big, full, mixed)
+        solveOne(&"{f} {p} {e} massless maxits 5", 0.0, 1e-12, 5, full, mixed)
+        solveOne(&"{f} {p} {e} massless zero", 0.0, 1e-12, big, full, mixed, 0.0)
+        for ns in [nBatch + 1, 2*nBatch + 1]:
+          solveMany(&"{f} {p} {e} batch m0", ns, full, mixed, zero = @[0, 2, 4])
     solveOne(&"{f} {p} odd source", 0.01, 1e-16, big, true, mixed, odd = true)
     solveOne(&"{f} {p} maxits 0", 0.01, 1e-12, 0, true, mixed)
     solveEEcheck(&"{f} {p} solveEE", 0.01, 1e-14, mixed)

@@ -1060,8 +1060,9 @@ proc applyM*[V: static int; T](s: StagGpu[V,T]; d, x: ptr UncheckedArray[T]; m: 
   s.ex[1].wait
   s.dslash(0, d, x, x, s.ex[1].rbuf, T(m), T(0.5), nil, dot = false, send = false)
 
-proc applyMfull*[V: static int; T](s: StagGpu[V,T]; d, x: ptr UncheckedArray[T]; m: float) =
-  ## d = (m + D/2) x on all sites, as stag.D
+proc applyMfull*[V: static int; T](s: StagGpu[V,T]; d, x: ptr UncheckedArray[T]; m: float; mo = m) =
+  ## d = (m + D/2) x on all sites, as stag.D; with mo, mo x_o for m x_o on
+  ## the odd sites
   let c = getDefaultComm()
   c.barrier
   s.ex[1].pack(x)
@@ -1072,7 +1073,7 @@ proc applyMfull*[V: static int; T](s: StagGpu[V,T]; d, x: ptr UncheckedArray[T];
   s.ex[0].pack(x)
   s.ex[0].start
   s.ex[0].wait
-  s.dslash(1, d, x, x, s.ex[0].rbuf, T(m), T(0.5), nil, dot = false, send = false)
+  s.dslash(1, d, x, x, s.ex[0].rbuf, T(mo), T(0.5), nil, dot = false, send = false)
 
 # solveM solves M x = (m + D/2) x = b through the even system,
 #   A x_e = q = 4m b_e - 2 D_eo b_o,  x_o = b_o/m - D_oe x_e/(2m)
@@ -1083,6 +1084,28 @@ proc applyMfull*[V: static int; T](s: StagGpu[V,T]; d, x: ptr UncheckedArray[T];
 # which for small m and r2req can exceed the target: rounding x_e by d
 # changes x_o by D_oe d/(2m) and b - M x by A d/(4m).  A correction y from
 # b - M x, added to x_e and x_o, is small, so its rounding is too.
+#
+# m = 0: the equations above divide by m.  stag.solve takes solveReconR
+# there, and stagForceSolve of hmcAction the even solve alone, without a
+# division:
+#   A y_e = 4 b_e,  x = M^+ y:  x_e = m y_e = 0,  x_o = -D_oe y_e/2   (b_o = 0)
+# solveM does the same for b_o = 0 and keeps y_e, the psi_e of
+# stagForceSolve, in x_e.  (y_e, x_o) is the x above with 1 for the m of q
+# and of x_o (oddMass), which solves M with the mass 1 on the odd rows,
+#   D_eo x_o/2 = b_e,  x_o + D_oe x_e/2 = 0,
+# through the same A.  The residual correctM checks is that of this system:
+# b_e - A y_e/4 on the even sites, as solveEE.  An odd source at m = 0 needs
+# the odd system: evenSource stops there.
+
+proc oddMass*(m: float): float =
+  ## the m of q and x_o in solveM: m, and 1 for m = 0, where x_e holds
+  ## 4 A^-1 b_e, the limit of x_e/m
+  if m == 0.0: 1.0 else: m
+
+proc evenSource(m, b2o: float) =
+  ## M^-1 b of an odd source at m = 0 comes from the odd system, which
+  ## solveM does not solve
+  if m == 0.0 and b2o != 0.0: qexError "solveM: m = 0 takes a source on the even sites"
 
 proc norm2EO[V: static int](s: StagGpu[V,float]; b: ptr UncheckedArray[float]; full: bool): array[2, float] =
   ## global |b_e|^2 and |b_o|^2, b_o = 0 unless full
@@ -1097,30 +1120,33 @@ proc targetA(m, stop, b2o: float): float =
   ## the CG target of |q - A x_e|^2 for |b - M x|^2 <= stop, as the CPU
   ## solveInner: 16m^2 (stop - |b_o|^2) for |b_o|^2 <= stop/2, as
   ## solveReconR and solveEE, else 0.99 16m^2 stop, as solveReconL, whose
-  ## margin covers the rounding of x_o
-  16.0*m*m*(if b2o <= 0.5*stop: stop - b2o else: 0.99*stop)
+  ## margin covers the rounding of x_o; m as in q, oddMass
+  let c = oddMass(m)
+  16.0*c*c*(if b2o <= 0.5*stop: stop - b2o else: 0.99*stop)
 
 proc rhs[V: static int](s: StagGpu[V,float]; q, b: ptr UncheckedArray[float]; m: float; full: bool) =
   ## q_e = 4m b_e - 2 D_eo b_o, b_o = 0 unless full
+  let c = oddMass(m)
   if full:
     getDefaultComm().barrier
     s.ex[1].pack(b)
     s.ex[1].start
     s.ex[1].wait
-    s.dslash(0, q, b, b, s.ex[1].rbuf, 4.0*m, -2.0, nil, dot = false, send = false)
+    s.dslash(0, q, b, b, s.ex[1].rbuf, 4.0*c, -2.0, nil, dot = false, send = false)
   else:
     let n6 = 6*s.ne
     onGpu(n6):
-      for i in gpuRange(n6): q[i] = 4.0*m*b[i]
+      for i in gpuRange(n6): q[i] = 4.0*c*b[i]
 
 proc reconO[V: static int](s: StagGpu[V,float]; x, b: ptr UncheckedArray[float]; m: float; full: bool) =
   ## x_o = b_o/m - D_oe x_e/(2m), b_o = 0 unless full
+  let c = oddMass(m)
   getDefaultComm().barrier
   s.ex[0].pack(x)
   s.ex[0].start
   s.ex[0].wait
-  if full: s.dslash(1, x, x, b, s.ex[0].rbuf, 1.0/m, -0.5/m, nil, dot = false, send = false)
-  else: s.dslash(1, x, x, x, s.ex[0].rbuf, 0.0, -0.5/m, nil, dot = false, send = false)
+  if full: s.dslash(1, x, x, b, s.ex[0].rbuf, 1.0/c, -0.5/c, nil, dot = false, send = false)
+  else: s.dslash(1, x, x, x, s.ex[0].rbuf, 0.0, -0.5/c, nil, dot = false, send = false)
 
 proc solveA[V: static int](s: StagGpu[V,float]; x, q: ptr UncheckedArray[float]; m, r2stop: float; maxits: int;
                            ss: ptr StagGpu[V,float32]; r2in: float; verb: int): tuple[its,nres: int] =
@@ -1164,7 +1190,8 @@ proc correctM[V: static int](s: StagGpu[V,float]; x, b: ptr UncheckedArray[float
   let ne6 = 6*s.ne
   let n6 = 6*s.n
   var inner = ss
-  s.applyMfull(r,x,m)
+  let mo = oddMass(m)
+  s.applyMfull(r,x,m,mo)
   onGpu(n6):
     for i in gpuRange(n6): r[i] = (if full or i<ne6: b[i] else: 0.0)-r[i]
   var rr = s.norm2EO(r,true)
@@ -1177,7 +1204,7 @@ proc correctM[V: static int](s: StagGpu[V,float]; x, b: ptr UncheckedArray[float
     s.reconO(y,r,m,true)
     onGpu(n6):
       for i in gpuRange(n6): y[i] += x[i]
-    s.applyMfull(r,y,m)
+    s.applyMfull(r,y,m,mo)
     onGpu(n6):
       for i in gpuRange(n6): r[i] = (if full or i<ne6: b[i] else: 0.0)-r[i]
     let next = s.norm2EO(r,true)
@@ -1191,7 +1218,7 @@ proc correctM[V: static int](s: StagGpu[V,float]; x, b: ptr UncheckedArray[float
       if inner == nil: break
       inner = nil
       if verb > 0: echo "GPU solveM: mixed correction stalled; retrying in FP64"
-      s.applyMfull(r,x,m)
+      s.applyMfull(r,x,m,mo)
       onGpu(n6):
         for i in gpuRange(n6): r[i] = (if full or i<ne6: b[i] else: 0.0)-r[i]
     if verb > 1:
@@ -1204,6 +1231,7 @@ proc solveM*[V: static int](s: StagGpu[V,float]; x, b: ptr UncheckedArray[float]
   ## A failed mixed correction retries in FP64 within the same budget.
   let t0 = epochTime()
   let b2 = s.norm2EO(b,full)
+  evenSource(m, b2[1])
   let bb = b2[0]+b2[1]
   let n6 = 6*s.n
   onGpu(n6):
@@ -1555,15 +1583,18 @@ proc dslashB[V: static int; C: static int; T](s: StagGpu[V,T]; q: int; d, x, y: 
 
 proc applyMfullB[V: static int; C: static int](s: StagGpu[V,float]; r, x: array[C, ptr UncheckedArray[float]];
                                              m: array[C, float]; so: array[C, int]) =
-  ## r_j = (m_j + D/2) x_j on all sites, with shared links and exchanges.
-  var h: array[C, float]
-  for j in 0..<C: h[j] = 0.5
+  ## r_j = (m_j + D/2) x_j on all sites, oddMass(m_j) x_j,o for m_j x_j,o as
+  ## solveM takes it, with shared links and exchanges.
+  var h, mo: array[C, float]
+  for j in 0..<C:
+    h[j] = 0.5
+    mo[j] = oddMass(m[j])
   for q in 0..1:
     getDefaultComm().barrier
     s.exB[1-q].packB(x, so)
     s.exB[1-q].start
     s.exB[1-q].wait
-    s.dslashB(q, r, x, x, s.exB[1-q].rbuf, m, h, so, nil, dot = false, send = false)
+    s.dslashB(q, r, x, x, s.exB[1-q].rbuf, (if q == 0: m else: mo), h, so, nil, dot = false, send = false)
 
 proc applyD2eeCGB[V: static int; C: static int; T](s: StagGpu[V,T]; w, r, t: array[C, ptr UncheckedArray[T]];
                                                    m2: array[C, float]; so: array[C, int];
@@ -2077,7 +2108,7 @@ proc rhsB[V: static int](s: StagGpu[V,float]; b: array[nBatch, ptr UncheckedArra
   let b4 = sysB(s.vecB[5], n6)
   var a4, t2: array[nBatch, float]
   for j in 0..<nBatch:
-    a4[j] = 4.0*m[j]
+    a4[j] = 4.0*oddMass(m[j])
     t2[j] = -2.0
   if full:
     getDefaultComm().barrier
@@ -2132,6 +2163,7 @@ proc solveMR[V: static int](s: StagGpu[V,float]; ss: StagGpu[V,float32];
           xi[k] = 0.0
           rj[k] = if full or k<n6: bi[k] else: 0.0
       let nn = s.norm2EO(rj,true)
+      evenSource(ms[j], nn[1])
       b2[j] = nn[0]+nn[1]
       prev[j] = b2[j]
       odd[j] = nn[1]
@@ -2155,8 +2187,8 @@ proc solveMR[V: static int](s: StagGpu[V,float]; ss: StagGpu[V,float32];
       forActive(live):
         var a,h: array[C,float]
         for j in 0..<C:
-          a[j] = 1.0/ms[so[j]]
-          h[j] = -0.5/ms[so[j]]
+          a[j] = 1.0/oddMass(ms[so[j]])
+          h[j] = -0.5/oddMass(ms[so[j]])
         s.exB[0].packB(sel(C,yd,so),so)
         s.exB[0].start
         s.exB[0].wait
@@ -2245,6 +2277,7 @@ proc solveMB[V: static int](s: StagGpu[V,float]; x, b: openArray[ptr UncheckedAr
         if (a and (1 shl j)) != 0:
           let i = sl[j]
           let b2 = s.norm2EO(b[i], full)
+          evenSource(m[i], b2[1])
           q2[j] = r[j]
           bb[j] = b2[0] + b2[1]
           rq[j] = targetA(m[i], sp[i].r2req*bb[j], b2[1])
@@ -2259,7 +2292,7 @@ proc solveMB[V: static int](s: StagGpu[V,float]; x, b: openArray[ptr UncheckedAr
     let bj = b[i]
     let rd = s.vec[7]
     s.reconO(yj,bj,m[i],full)
-    s.applyMfull(rd,yj,m[i])
+    s.applyMfull(rd,yj,m[i],oddMass(m[i]))
     onGpu(na):
       for k in gpuRange(na): rd[k] = (if full or k<n6: bj[k] else: 0.0)-rd[k]
     let rr = s.norm2EO(rd,true)
@@ -2312,8 +2345,8 @@ proc solveMB[V: static int](s: StagGpu[V,float]; x, b: openArray[ptr UncheckedAr
         forActive(d):
           var a, b: array[C, float]
           for j in 0..<C:
-            a[j] = 1.0/ms[so[j]]
-            b[j] = -0.5/ms[so[j]]
+            a[j] = 1.0/oddMass(ms[so[j]])
+            b[j] = -0.5/oddMass(ms[so[j]])
           s.exB[0].packB(sel(C, yd, so), so)
           s.exB[0].start
           s.exB[0].wait

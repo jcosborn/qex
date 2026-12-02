@@ -15,6 +15,13 @@
 ## a trajectory repeats bit for bit, as the checkpoint test needs.  One boundary condition holds for all
 ## fermion actions.
 ##
+## A fermion action and the numerator of a ratio take the mass 0, as in
+## hmcAction: solveM then follows solveReconR and stagForceSolve (stagGpu).
+## For the ratio, stag.solve of hmcAction solves the even and the odd part of
+## the source M(-m_den) phi one after the other; here the even part alone is
+## solved, as the odd part D_oe phi/2 has the solution x_e = phi_e, which the
+## odd solve of hmcAction reaches within a_tol.
+##
 ## The smearing force is linear in the one link force, so the fermion
 ## actions of a level add their one link forces and pull the sum back once.
 ## The force stats of each action need its own pullback: with forceStats = 1
@@ -192,14 +199,19 @@ proc zeroOdd(h: HmcGpu; v: ptr UncheckedArray[float]) =
   onGpu(h.s.n - h.s.ne):
     x.odd := 0
 
+proc zeroEven(h: HmcGpu; v: ptr UncheckedArray[float]) =
+  let x = h.vecField(v)
+  onGpu(h.s.ne):
+    x.even := 0
+
 proc zeroLinks(h: HmcGpu; v: ptr UncheckedArray[float]) =
   let x = h.gg.linkField(v)
   onGpu(4*h.gg.n):
     x := 0
 
 proc resid(h: HmcGpu; x, b: ptr UncheckedArray[float]; m: float): float =
-  ## |b - M(m) x|^2/|b|^2 over all sites
-  h.s.applyMfull(h.w, x, m)
+  ## |b - M(m) x|^2/|b|^2 over all sites, of the system solveM solves
+  h.s.applyMfull(h.w, x, m, oddMass(m))
   let bv = h.vecField(b)
   let wv = h.vecField(h.w)
   let r = siteRed(bv, e, [roSum, roSum]):
@@ -249,9 +261,10 @@ proc solveAll(h: HmcGpu; sys: var seq[Sys]; mixed = false) =
   ## with D = stag.D, each until |b - M x|^2 <= r2req |b|^2, together by
   ## solveM of several systems: with full as stag.solve, else for b_o = 0
   ## as stag.solve and stagForceSolve, whose psi_e = x_e/m, psi_o = -2 x_o,
-  ## so the one link force of psi is -2/m that of x.  With a full source
-  ## all solve with full, the others have zero odd sites.  resid checks the
-  ## residuals the statistics record.
+  ## so the one link force of psi is -2/m that of x.  For m = 0, with
+  ## b_o = 0 only, x_e holds psi_e itself and x_o = -psi_o/2 (solveM).  With
+  ## a full source all solve with full, the others have zero odd sites.
+  ## resid checks the residuals the statistics record.
   if sys.len == 0: return
   tic()
   let full = sys.anyIt(it.full)
@@ -357,8 +370,12 @@ proc action(h: HmcGpu; level: GpuLevel): seq[float] =
       owner.add i
     of gkRatio:  # |M(-m_num)^-1 M(-m_den) phi|^2/2
       discard h.smear
-      h.s.applyMfull(a.src, a.phi, -a.massDen)
-      sys.add Sys(x: a.x, b: a.src, m: -a.mass, full: true, sp: a.spa)
+      if a.mass == 0:
+        # x = phi - m_den M(0)^-1 phi:  x_e = phi_e,  x_o = -m_den (M(0)^-1 phi)_o
+        sys.add Sys(x: a.x, b: a.phi, m: -a.mass, sp: a.spa)
+      else:
+        h.s.applyMfull(a.src, a.phi, -a.massDen)
+        sys.add Sys(x: a.x, b: a.src, m: -a.mass, full: true, sp: a.spa)
       owner.add i
     of gkPV:  # |M(m) phi|^2/2
       discard h.smear
@@ -367,7 +384,13 @@ proc action(h: HmcGpu; level: GpuLevel): seq[float] =
   h.solveAll(sys)
   for j, i in owner:
     let a = level.actions[i]
-    result[i] = 0.5*h.s.norm2(a.x)
+    if a.mass == 0:
+      # y = M(0)^-1 phi has y_e = 0, where solveM leaves psi_e:
+      #   fermion  |y_o|^2/2,  ratio  (|phi|^2 + m_den^2 |y_o|^2)/2
+      h.zeroEven a.x
+      result[i] = if a.kind == gkFermion: 0.5*h.s.norm2(a.x)
+                  else: 0.5*(h.s.norm2(a.phi) + a.massDen*a.massDen*h.s.norm2(a.x))
+    else: result[i] = 0.5*h.s.norm2(a.x)
     if a.kind == gkFermion: a.solveStats("AS", sys[j].sp, sys[j].sp.seconds)
 
 proc force(h: HmcGpu; li: int; dtau: float) =
@@ -429,7 +452,7 @@ proc force(h: HmcGpu; li: int; dtau: float) =
       else:
         let sc = if a.kind == gkFermion: 0.25*dtau
                  else: 0.25*dtau*(a.massDen*a.massDen - a.mass*a.mass)
-        t = -2.0*sc/a.mass
+        t = -2.0*sc/oddMass(a.mass)  # x_e = m psi_e, and psi_e for m = 0
       if each:
         h.zeroLinks h.fl
         h.s.outerM(h.fl, a.x, t)

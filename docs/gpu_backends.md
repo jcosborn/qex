@@ -181,7 +181,7 @@ start from zero and require:
 - `solveM`: `||b - M x||² <= r2req ||b||²`. Unless `full=true`, the odd
   source is taken as zero and is not read. The output includes both parities.
 
-`solveM` uses a nonzero mass and the even system
+For a nonzero mass `solveM` uses the even system
 
 ```text
 q   = 4m b_e - 2 D_eo b_o
@@ -195,6 +195,25 @@ and zero on odd sites. The full solve uses its absolute target
 the even CG target is
 `16m² (stop-||b_o||²)` when `||b_o||² <= stop/2`, otherwise
 `0.99 * 16m² * stop`. The latter leaves a margin for reconstruction.
+
+With `m = 0` these equations divide by the mass. `solveM` then takes a
+source on the even sites, and stops with an error for a nonzero odd source.
+It solves as `solveReconR` of `stag.solve` and `stagForceSolve` of
+`hmcAction` do:
+
+```text
+A y_e = 4 b_e
+x_o = -D_oe y_e/2
+```
+
+`x_o` is the odd part of `M^-1 b`, whose even part is zero. `x_e` holds
+`y_e = 4 A^-1 b_e`, the limit of `x_e/m`, which the fermion force of
+`hmcActionGpu` takes. These are the equations above, and their CG target,
+with 1 for the `m` of `q` and `x_o` (`oddMass`): the system with the mass
+1 on the odd rows, `D_eo x_o/2 = b_e` and `x_o + D_oe x_e/2 = 0`, whose
+residual `solveM` checks and records. On the even sites it is
+`b_e - A y_e/4`, the residual of `solveEE`. `applyMfull(d, x, m, mo)`
+applies that operator.
 
 Convergence is decided by the residual recomputed with the precise
 operator. A trial correction replaces the accepted solution only if it
