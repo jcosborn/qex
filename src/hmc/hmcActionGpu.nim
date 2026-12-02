@@ -10,6 +10,8 @@
 ## uploaded, and the links come back once per trajectory.  The operators and
 ## solves follow stag.D, stag.solve and stagForceSolve of hmcAction with their
 ## stopping rules, so trajectories agree with hmcAction to rounding.  The
+## solves of a step run together and then print the stagSolve lines of
+## hmcAction, each with its share of their time.  The
 ## sums do not depend on the order of the device threads (sums in a fixed
 ## order, the CG of stagGpu in a fixed order or exactly), so
 ## a trajectory repeats bit for bit, as the checkpoint test needs.  One boundary condition holds for all
@@ -20,7 +22,9 @@
 ## For the ratio, stag.solve of hmcAction solves the even and the odd part of
 ## the source M(-m_den) phi one after the other; here the even part alone is
 ## solved, as the odd part D_oe phi/2 has the solution x_e = phi_e, which the
-## odd solve of hmcAction reaches within a_tol.
+## odd solve of hmcAction reaches within a_tol.  The stagSolve line of this
+## solve has the iterations and the residual of the even solve, that of
+## hmcAction those of both solves.
 ##
 ## The smearing force is linear in the one link force, so the fermion
 ## actions of a level add their one link forces and pull the sum back once.
@@ -264,7 +268,9 @@ proc solveAll(h: HmcGpu; sys: var seq[Sys]; mixed = false) =
   ## so the one link force of psi is -2/m that of x.  For m = 0, with
   ## b_o = 0 only, x_e holds psi_e itself and x_o = -psi_o/2 (solveM).  With
   ## a full source all solve with full, the others have zero odd sites.
-  ## resid checks the residuals the statistics record.
+  ## resid checks the residuals the statistics record.  Each solve prints
+  ## the stagSolve line of stag.solve and stagForceSolve, in the order of sys;
+  ## solveM gets their solvers' verbosity, one less.
   if sys.len == 0: return
   tic()
   let full = sys.anyIt(it.full)
@@ -277,12 +283,15 @@ proc solveAll(h: HmcGpu; sys: var seq[Sys]; mixed = false) =
     ms[j] = sys[j].m
     sps[j] = sys[j].sp
     sps[j].resetStats
+    dec sps[j].verbosity
   if mixed: h.s.solveM(xs, bs, ms, sps, addr h.ss, r2in = h.r2in, full = full)
   else: h.s.solveM(xs, bs, ms, sps, full = full)
   for j in 0..<sys.len:
     var sp = sps[j]
     sp.r2.init h.resid(sys[j].x, sys[j].b, sys[j].m)
+    inc sp.verbosity
     sys[j].sp = sp
+    if sp.verbosity > 0: echo "stagSolve: ", sp.getStats
   toc()
 
 proc addForce(h: HmcGpu; a: GpuAction; secs: float) =
