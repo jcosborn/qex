@@ -47,18 +47,24 @@ proc default*(g: Gauge) =
 
 proc newGaugeSeq*(l: Layout): auto =
   let nd = l.nDim
-  result = newSeq[type(l.ColorMatrix())](nd)
+  var g = newSeq[type(l.ColorMatrix())](nd)
   for i in 0..<nd:
-    result[i] = l.ColorMatrix()
-    result[i] := 1
+    g[i] = l.ColorMatrix()
+  threads:
+    for i in 0..<nd:
+      g[i] := 1
+  g
 template newGauge*(l: Layout): auto = newGaugeSeq(l)
 
 proc newGaugeSeq*(l: Layout, Nc: static[int]): auto =
   let nd = l.nDim
-  result = newSeq[type(l.ColorMatrix(Nc))](nd)
+  var g = newSeq[type(l.ColorMatrix(Nc))](nd)
   for i in 0..<nd:
-    result[i] = l.ColorMatrix(Nc)
-    result[i] := 1
+    g[i] = l.ColorMatrix(Nc)
+  threads:
+    for i in 0..<nd:
+      g[i] := 1
+  g
 template newGauge*(l: Layout, Nc: static[int]): auto = newGaugeSeq(l, Nc)
 
 proc newGauge*[T](g: seq[T]): auto =
