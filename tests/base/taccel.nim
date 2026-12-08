@@ -76,8 +76,14 @@ proc checkHalo(lo: auto; reps: int): float =
           for a in 0..<ne:
             hf[(e*ne + a)*V + k] = float(8*lo.site(e, k, z) + a) + 0.5*float(rep)
       gpuMemCpyToGpu(f, addr hf[0], ne*n*sizeof(float))
-      ex.pack(f)
-      ex.start
+      if rep mod 2 == 0:
+        ex.pack(f)
+        ex.start
+      else:  # the messages first, then the stores into peers
+        ex.pack(f, part = spMsg)
+        ex.start(spMsg)
+        ex.pack(f, part = spPeer)
+        ex.start(spPeer)
       ex.wait
       let hr = host(ex.rbuf, ne*ex.nrecv)
       for e in o0..<o1:

@@ -249,6 +249,10 @@ proc haloSource*[L](hl: HaloLayout[L], gm: GatherMap; sites = false; blocks = fa
 var haloIpc* = true  ## peers on the same host store into each other's device memory, with the GPU backends
 
 type
+  SendPart* = enum  ## the send slots pack and start take
+    spAll
+    spMsg  ## those of the messages
+    spPeer  ## those stored into device memory of this host
   GpuHaloEx*[T] = ref object
     ## Halo exchange of a field in device memory in the qex SIMD layout: real
     ## c of site i at ((i div v)*ne + c)*v + i mod v for v lanes.  The
@@ -265,6 +269,9 @@ type
     ## halo sites are left to the caller, see haloSource.
     ## A peer rewrites rbuf in its next exchange; callers order exchanges of
     ## the same object with a global sum or barrier in between.
+    ## The slots of the messages come first, nsm of them.  pack and start
+    ## take them alone with spMsg and the other slots with spPeer, so that
+    ## the messages travel while the kernels store into the peers.
     ##
     ## With sites, on the CPU backend, rbuf holds halo sites in the layout
     ## of a field, for kernels that compute on SIMD vectors: the halo sites
@@ -274,6 +281,7 @@ type
     ## the messages.
     ne*, n*, v*: int  # reals per site, local sites, lanes
     nsend*, nrecv*, nslot*: int  # send slots, receive positions, slots per site at most
+    nsm*: int  # send slots of the messages, the first ones
     sites*: bool
     mbuf: ptr UncheckedArray[T]  # with sites: the receive buffer of the messages
     mdst, mofs, mstr: ptr UncheckedArray[int32]  # with sites, per received element: its halo lane, its component 0 and stride in mbuf
@@ -291,7 +299,8 @@ type
     comm: Comm
     flags: seq[char]
     mems: seq[QMP_msgmem_t]
-    msg: QMP_msghandle_t  # all receives and sends, declared once
+    msg: QMP_msghandle_t  # the receives and the sends of the messages, declared once
+    flg: QMP_msghandle_t  # the sends of the flags to the peers
 
 proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false; blocks = false): GpuHaloEx[T] =
   ## sites: the halo as sites where kernels compute on SIMD vectors (the CPU
@@ -305,13 +314,31 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false; bloc
   let st = sites and backendIsCpu
   doAssert not (st and blocks)
   var ex = GpuHaloEx[T](ne: ne, n: n, v: v, nsend: gm.sidx.len, nrecv: gm.rdest.len, comm: c, sites: st)
-  let sb = blockStarts(gm.smsginfo, v)
+  ex.rmsg = gm.rmsginfo
+  ex.rpeer.newSeq(ex.rmsg.len)
+  var sp = newSeq[bool](gm.smsginfo.len)  # the send messages of gm to peers
+  when ipc:
+    var host = newSeq[float](c.size)  # host name hash of each rank
+    # 52 bits, exact in float64: a collision would map a remote rank as a peer
+    host[c.rank] = float(hash(getHostname()) and ((1 shl 52) - 1))
+    c.allReduce(addr host[0], c.size)
+    for i, m in gm.smsginfo: sp[i] = haloIpc and host[m.rank] == host[c.rank]
+    for i, m in ex.rmsg: ex.rpeer[i] = haloIpc and host[m.rank] == host[c.rank]
+    toc("hosts")
+  var sidx: seq[int32]  # the send slots: those of the messages, then those of the peers
+  for p in [false, true]:
+    for i, m in gm.smsginfo:
+      if sp[i] == p:
+        ex.smsg.add MsgInfo(rank: m.rank, start: int32 sidx.len, count: m.count)
+        ex.speer.add p
+        sidx.add gm.sidx[int(m.start) ..< int(m.start + m.count)]
+    if not p: ex.nsm = sidx.len
+  let sb = blockStarts(ex.smsg, v)
   let rb = blockStarts(gm.rmsginfo, v)
   if blocks: ex.nrecv = int rb[^1]
-  template soff(i: int): int = (if blocks: ne*int(sb[i]) else: ne*int(gm.smsginfo[i].start))  # message i in sbuf
+  template soff(i: int): int = (if blocks: ne*int(sb[i]) else: ne*int(ex.smsg[i].start))  # message i in sbuf
   template roff(i: int): int = (if blocks: ne*int(rb[i]) else: ne*int(gm.rmsginfo[i].start))  # message i in rbuf
   template mlen(m: MsgInfo): int = (if blocks: ne*((int(m.count) + v - 1) div v * v) else: ne*int(m.count))
-  var sidx = gm.sidx
   var hp: seq[int32]  # with sites: the halo position of each halo lane
   var ld: seq[int32]  # with sites: the halo positions filled from this rank
   if st:
@@ -338,8 +365,6 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false; bloc
       if m > 0:
         onGpu(m):
           for i in gpuRange(m): b[i] = T(0)
-  ex.smsg = gm.smsginfo
-  ex.rmsg = gm.rmsginfo
   ex.flags.newSeq(1 + ex.rmsg.len)
   var cnt = newSeq[int32](n)
   for j in sidx: inc cnt[j]
@@ -379,16 +404,7 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false; bloc
         rs[m.start+k] = int32 m.count
   ex.rofs = ro.toDevice
   ex.rstr = rs.toDevice
-  ex.speer.newSeq(ex.smsg.len)
-  ex.rpeer.newSeq(ex.rmsg.len)
   when ipc:
-    var host = newSeq[float](c.size)  # host name hash of each rank
-    # 52 bits, exact in float64: a collision would map a remote rank as a peer
-    host[c.rank] = float(hash(getHostname()) and ((1 shl 52) - 1))
-    c.allReduce(addr host[0], c.size)
-    for i, m in ex.smsg: ex.speer[i] = haloIpc and host[m.rank] == host[c.rank]
-    for i, m in ex.rmsg: ex.rpeer[i] = haloIpc and host[m.rank] == host[c.rank]
-    toc("hosts")
     var rout = newSeq[GpuIpc](ex.rmsg.len)
     var sin = newSeq[GpuIpc](ex.smsg.len)
     # The transfers use rout and sin until the waits, and the comm calls
@@ -439,7 +455,7 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false; bloc
   ex.sstr = ss.toDevice
   toc("peers")
   let qc = CommQmp(c).comm
-  var hs: seq[QMP_msghandle_t]
+  var hs, hf: seq[QMP_msghandle_t]
   for i, m in ex.rmsg:
     let rbf = if st: ex.mbuf else: ex.rbuf
     let mm = if ex.rpeer[i]: QMP_declare_msgmem(addr ex.flags[1+i], 1)
@@ -450,8 +466,10 @@ proc newGpuHaloEx*[T](gm: GatherMap, ne, n, v: int, c: Comm; sites = false; bloc
     let mm = if ex.speer[i]: QMP_declare_msgmem(addr ex.flags[0], 1)
              else: QMP_declare_msgmem(addr ex.sbuf[soff(i)], csize_t(mlen(m)*sizeof(T)))
     ex.mems.add mm
-    hs.add QMP_comm_declare_send_to(qc, mm, cint m.rank, 0)
+    let h = QMP_comm_declare_send_to(qc, mm, cint m.rank, 0)
+    if ex.speer[i]: hf.add h else: hs.add h
   if hs.len > 0: ex.msg = QMP_declare_multiple(addr hs[0], cint hs.len)
+  if hf.len > 0: ex.flg = QMP_declare_multiple(addr hf[0], cint hf.len)
   ex
 
 template sendSite*(sl, sd, st: untyped; nslot, n, i, c0: int; v: untyped) =
@@ -470,34 +488,37 @@ template recvSite*(ro, rs, rb: untyped; p: int; v: untyped) =
   let sk = int rs[p]
   for c in 0..<v.len: v[c] = rb[o + c*sk]
 
-template packAt*(si, sd, st: untyped; ne, ns, v, t: int; f: untyped) =
-  ## Stores real t of the send slots of f, component t div ns of slot
-  ## t mod ns, inside a kernel.
+template packAt*(si, sd, st: untyped; ne, ns, v, t: int; f: untyped; nf = ne; k0 = 0) =
+  ## Stores real t of the ns send slots from k0 of f, component t div ns of
+  ## slot k0 + t mod ns, inside a kernel.  f has nf reals per site.
   let c = t div ns
-  let k = t - c*ns
+  let k = k0 + t - c*ns
   let j = int si[k]
-  sd[k][c*int st[k]] = f[((j div v)*ne + c)*v + j mod v]
+  sd[k][c*int st[k]] = f[((j div v)*nf + c)*v + j mod v]
 
-proc pack*[T](ex: GpuHaloEx[T], f: ptr UncheckedArray[T]) =
-  ## Stores the send slots of f; returns before the kernel completes, start
-  ## waits for it.
+proc pack*[T](ex: GpuHaloEx[T], f: ptr UncheckedArray[T]; nf = ex.ne; part = spAll) =
+  ## Stores the send slots of f, a field of nf reals per site whose first
+  ## ex.ne go; returns before the kernel completes, start waits for it.
   let ne = ex.ne
   let v = ex.v
-  let ns = ex.nsend
+  let k0 = if part == spPeer: ex.nsm else: 0
+  let ns = (if part == spMsg: ex.nsm else: ex.nsend) - k0
   let si = ex.sidx
   let sd = ex.sdst
   let st = ex.sstr
   onGpuQueue(ne*ns):
-    for t in gpuRange(ne*ns): packAt(si, sd, st, ne, ns, v, t, f)
+    for t in gpuRange(ne*ns): packAt(si, sd, st, ne, ns, v, t, f, nf, k0)
 
-proc start*[T](ex: GpuHaloEx[T]) =
+proc start*[T](ex: GpuHaloEx[T]; part = spAll) =
   ## Starts the receives and sends after the queued kernels storing the
-  ## slots complete; MPI reads the device buffers directly.  Without
+  ## slots complete; MPI reads the device buffers directly.  spMsg starts
+  ## the receives and the messages, spPeer the flags to the peers.  Without
   ## messages nothing waits, so that the kernels of a rank without
   ## neighbors queue up.
   if ex.mems.len > 0:
     gpuWaitAsync()
-    discard QMP_start(ex.msg)
+    if part != spPeer and not ex.msg.isEmpty: discard QMP_start(ex.msg)
+    if part != spMsg and not ex.flg.isEmpty: discard QMP_start(ex.flg)
     ex.busy = true
 
 proc wait*[T](ex: GpuHaloEx[T]; sync = true) =
@@ -505,7 +526,8 @@ proc wait*[T](ex: GpuHaloEx[T]; sync = true) =
   ## kernels instead, so that the host may read what they wrote.
   ## With sites, copies the received lanes into the halo, once per start.
   if ex.mems.len > 0:
-    discard QMP_wait(ex.msg)
+    if not ex.msg.isEmpty: discard QMP_wait(ex.msg)
+    if not ex.flg.isEmpty: discard QMP_wait(ex.flg)
     if ex.sites and ex.busy:
       ex.busy = false
       let ne = ex.ne
@@ -526,7 +548,8 @@ proc wait*[T](ex: GpuHaloEx[T]; sync = true) =
 
 proc free*[T](ex: GpuHaloEx[T]) =
   if ex.mems.len > 0:
-    QMP_free_msghandle(ex.msg)
+    if not ex.msg.isEmpty: QMP_free_msghandle(ex.msg)
+    if not ex.flg.isEmpty: QMP_free_msghandle(ex.flg)
     for m in ex.mems: QMP_free_msgmem(m)
     ex.mems.setLen(0)
   when ipc:
