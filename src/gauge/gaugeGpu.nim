@@ -23,6 +23,7 @@ import backend/cgfield
 export accel, halogpu, cgfield
 import physics/qcdTypes
 import base/metaUtils
+import std/strutils
 getOptimPragmas()
 
 type
@@ -34,18 +35,30 @@ type
     box*: GpuBox[siteLanes(V)]  # the sites of the field kernels and their neighbors
     rev*: seq[SendList]  # the box lanes that compute sites of other ranks, to their owners
     hx*: array[4, GpuHaloEx[float]]  # lanes: the halo of the box of each direction, with blocks
+    hc*: array[4, GpuHaloEx[float]]  # lanes, su3: exchanges of rows 0 and 1 of the links, 12 reals
+    nr*: int  # reals per link that update exchanges: 18 with hx, 12 with hc and row 2 rebuilt into the halo of hx
     hq*: array[4, Halo[Layout[V], RawField[V,DColorMatrixV], DColorMatrixV]]  # SIMD sites: QEX's halo of each direction
     hm*: HaloMap[Layout[V]]  # SIMD sites: the map of hq, of the computing halo sites (fill gives the copies)
+
+var haloReals* = 12
+  ## Reals per link in the halo exchange of a GpuGauge made with su3: 12, rows
+  ## 0 and 1, the receiver rebuilding row 2 = conj(row 0 x row 1); or 18.
+var haloEarly* = true
+  ## update starts the messages of its exchange before the kernels store into
+  ## the peers, so that the messages travel meanwhile.
 
 template lo18*(V, k: untyped): untyped =
   ## real 0 of site k in a link field, real e is e*V further
   (k div V)*(18*V) + k mod V
 
-proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
+proc newGpuGauge*[V: static int](lo: Layout[V]; su3 = false): GpuGauge[V] =
   ## The links of lo on the device with the box of reach 1 and the
   ## exchanges of its halo.  With whole SIMD sites V is VLEN (the halos hold
   ## DColorMatrixV).  The box raises ValueError for a local extent 1 in a
   ## direction split over 2 ranks, where it would hold a site twice.
+  ## su3: the links are in SU(3).  With lanes and haloReals = 12 the exchange
+  ## then carries rows 0 and 1, while the links of the last upload were in
+  ## SU(3).
   tic("newGpuGauge")
   let nd = lo.nDim
   let no = lo.nSitesOuter
@@ -53,9 +66,14 @@ proc newGpuGauge*[V: static int](lo: Layout[V]): GpuGauge[V] =
   result.lo = lo
   result.n = n
   result.u = cast[ptr UncheckedArray[float]](gpuMalloc(4*18*n*sizeof(float)))
+  result.nr = 18
   when siteLanes(V) == 1:
     let (b, gm, rev) = laneBox(lo)
-    for mu in 0..<nd: result.hx[mu] = newGpuHaloEx[float](gm, 18, n, V, getDefaultComm(), blocks = true)
+    if haloReals notin [12, 18]: qexError "newGpuGauge: haloReals is 12 or 18"
+    if su3: result.nr = haloReals
+    for mu in 0..<nd:
+      result.hx[mu] = newGpuHaloEx[float](gm, 18, n, V, getDefaultComm(), blocks = true)
+      if result.nr == 12: result.hc[mu] = newGpuHaloEx[float](gm, 12, n, V, getDefaultComm(), blocks = true)
   else:
     static: doAssert V == VLEN, "newGpuGauge: whole SIMD sites of VLEN lanes"
     var w = newSeq[int](nd)
@@ -74,13 +92,23 @@ proc free*[V: static int](g: var GpuGauge[V]) =
   gpuFree(g.u)
   for mu in 0..3:
     if g.hx[mu] != nil: g.hx[mu].free
+    if g.hc[mu] != nil: g.hc[mu].free
   g.box.free
 
 proc upload*[V: static int](g: var GpuGauge[V]; d: ptr UncheckedArray[float]; f: openArray[Field]) =
-  ## the links f to d, [4][n div V][18][V] as g.u
+  ## the links f to d, [4][n div V][18][V] as g.u.  With hc, links for g.u
+  ## go by 12 reals until the next upload if every one is in SU(3) within
+  ## 1e-12, |U^+ U - 1|^2 + |det U - 1|^2 <= 20e-24 as checkSU, else by 18.
   for mu in 0..3:
     gpuMemCpyToGpu(addr d[18*mu*g.n], addr f[mu][0], 18*g.n*sizeof(float))
-  if d == g.u: g.fresh = false
+  if d == g.u:
+    g.fresh = false
+    if g.hc[0] != nil:
+      let u = g.linkField(g.u)
+      let ur = rd(u)
+      let dv = siteRed(u, e, [roMax]): [float(simdMax(ur[e].checkSU))]
+      g.nr = if dv[0] <= 20e-24: 12 else: 18
+      if g.nr == 18: echo "GPU gauge halo: links off SU(3) by ", sqrt(dv[0]/20.0), ", 18 reals per link"
 
 proc download*[V: static int](g: GpuGauge[V]; f: openArray[Field]; d: ptr UncheckedArray[float]) =
   for mu in 0..3:
@@ -106,6 +134,20 @@ proc copy*[V: static int](g: GpuGauge[V]; d, s: ptr UncheckedArray[float]) =
   onGpu(4*g.n):
     df := sf
 
+proc echoHalo*[V: static int](g: GpuGauge[V]) =
+  ## With lanes: the reals per link of the exchange, and the MB a rank sends
+  ## per exchange, the mean over the ranks: in messages, and stored by its
+  ## kernels into peers.
+  when siteLanes(V) == 1:
+    var b: array[2, float]
+    for mu in 0..3:
+      b[0] += float(8*g.nr*g.hx[mu].nsm)  # hc has the slots of hx
+      b[1] += float(8*g.nr*(g.hx[mu].nsend - g.hx[mu].nsm))
+    getDefaultComm().allReduce(addr b[0], 2)
+    let f = 1e-6/float(nRanks)
+    echo "GPU gauge halo: ", g.nr, " reals per link, MB per rank in messages ", formatFloat(f*b[0], ffDecimal, 1),
+      ", into peers ", formatFloat(f*b[1], ffDecimal, 1)
+
 proc halos*[V: static int](g: GpuGauge[V]): GpuHalos[V, gpuType(DColorMatrixV)] =
   ## g.u with the halo of the box, for kernels on g.box; current after update
   type T = gpuType(DColorMatrixV)
@@ -117,17 +159,49 @@ proc halos*[V: static int](g: GpuGauge[V]): GpuHalos[V, gpuType(DColorMatrixV)] 
     for mu in 0..3: result.h[mu] = cast[ptr UncheckedArray[T]](addr g.hq[mu].halo[0])
     result.nh = g.box.nb - g.box.n
 
+proc mrow2*(m: var array[18, float]) {.gpuInline.} =
+  ## row 2 = conj(row 0 x row 1), for m in SU(3)
+  forStatic b, 0, 2:
+    const b1 = (b+1) mod 3
+    const b2 = (b+2) mod 3
+    m[12+2*b] = m[2*b1]*m[6+2*b2] - m[2*b1+1]*m[7+2*b2] - m[2*b2]*m[6+2*b1] + m[2*b2+1]*m[7+2*b1]
+    m[13+2*b] = m[2*b2]*m[7+2*b1] + m[2*b2+1]*m[6+2*b1] - m[2*b1]*m[7+2*b2] - m[2*b1+1]*m[6+2*b2]
+
 proc update*[V: static int](g: var GpuGauge[V]) =
   ## Exchanges the halo of the box of g.u.  The barrier keeps a peer from
   ## rewriting a halo while a kernel of this rank still reads the previous
-  ## one.
+  ## one.  With g.nr = 12 the exchange carries rows 0 and 1 of each link,
+  ## and row 2 = conj(row 0 x row 1) here: the owner's row 2 but for the
+  ## drift of its link off SU(3) since the upload.
   if g.fresh: return
   tic("gauge halo")
   getDefaultComm().barrier
   when siteLanes(V) == 1:
-    for mu in 0..3: g.hx[mu].pack(cast[ptr UncheckedArray[float]](addr g.u[18*mu*g.n]))
-    for mu in 0..3: g.hx[mu].start
-    for mu in 0..3: g.hx[mu].wait
+    template u(mu: int): untyped = cast[ptr UncheckedArray[float]](addr g.u[18*mu*g.n])
+    let x = if g.nr == 12: g.hc else: g.hx
+    if haloEarly:
+      for mu in 0..3: x[mu].pack(u(mu), 18, spMsg)
+      for mu in 0..3: x[mu].start(spMsg)
+      for mu in 0..3: x[mu].pack(u(mu), 18, spPeer)
+      for mu in 0..3: x[mu].start(spPeer)
+    else:
+      for mu in 0..3: x[mu].pack(u(mu), 18)
+      for mu in 0..3: x[mu].start
+    for mu in 0..3: x[mu].wait
+    if g.nr == 12:  # the halo of hx = the rows 0 and 1 received, and row 2
+      for mu in 0..3:
+        let np = g.hc[mu].nrecv
+        let r = g.hc[mu].rbuf
+        let h = g.hx[mu].rbuf
+        onGpuQueue(np):
+          for p in gpuRange(np):
+            let o = p mod V + (p div V)*(12*V)
+            let q = p mod V + (p div V)*(18*V)
+            var m {.noInit.}: array[18, float]
+            forStatic c, 0, 11: m[c] = r[o + c*V]
+            mrow2(m)
+            forStatic c, 0, 17: h[q + c*V] = m[c]
+      gpuWaitAsync()  # the halo is whole on return
   else:
     for mu in 0..3: g.hq[mu].update(g.hm, getDefaultComm())
     g.box.fill(g.halos)

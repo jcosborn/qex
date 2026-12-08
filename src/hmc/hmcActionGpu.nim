@@ -123,7 +123,7 @@ proc newHmcGpu*[U,R,S](uc: GaugeConfiguration[U]; srng: S; prng: R; tau: float; 
   if mixed:
     result.ss = newStagGpu(gs, float32, reals, batch = true, recon64 = recon64, reconFma = reconFma)
     result.ss.fixed = fixed
-  result.gg = newGpuGauge(lo)
+  result.gg = newGpuGauge(lo, su3 = true)
   result.sgo = newGpuGauge(lo)
   result.hg = newHypGpu(lo)
   for d in [addr result.p, addr result.f, addr result.bu, addr result.ft, addr result.fl,

@@ -86,6 +86,27 @@ completion. Other messages carry device buffers through QMP and require
 GPU-aware MPI. `haloIpc=false` (`-ipc:0` in the programs) uses that message
 path for peers on the same host as well.
 
+The send slots of the messages come first, and `pack` and `start` take them
+alone with `spMsg` and the slots stored into peers with `spPeer`.
+`GpuGauge.update` packs and starts the messages first, so that they travel
+while the kernels store into the peers; `haloEarly=false` (`-hearly:0`)
+packs and starts all slots at once.
+
+The exchange of thin links, `newGpuGauge(lo, su3 = true)`, carries rows 0 and
+1 of each link, 12 reals, and the receiver rebuilds row 2 as
+conj(row 0 x row 1). `upload` checks the links, and until the next upload
+whole links go if one is off SU(3) by more than 1e-12, as after a hot start
+or a single precision file. `haloReals=18` (`-hreals:18`) always exchanges
+whole links.
+
+Launchers put consecutive ranks on a node. The rank index counts the rank
+grid along t first, so those ranks are neighbors in t. `-rankblock:b0,b1,b2,b3`
+makes each block of that shape in the rank grid a run of consecutive ranks:
+with 4 GPUs per node and N nodes, `-rank_geom:1.1.4.N -rankblock:1,1,4,1`
+gives a node one t slab with its ranks side by side in z, and the nodes
+exchange the small t faces. `GpuGauge.echoHalo` prints the MB a rank sends
+per exchange in messages and into peers.
+
 Ranks sharing an exchange must agree on the sequence of sends and receives.
 Finish pending kernels and messages before reusing or freeing their buffers.
 

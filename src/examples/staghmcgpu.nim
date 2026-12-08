@@ -71,7 +71,10 @@ threads:
   gs.stagPhase
 
 haloIpc = intParam("ipc", 1) != 0
-var gg = newGpuGauge(lo)
+haloReals = intParam("hreals", 12)
+haloEarly = intParam("hearly", 1) != 0
+var gg = newGpuGauge(lo, su3 = true)
+gg.echoHalo
 let reals = if intParam("recon", 1) != 0: stagReals else: 18
 var s = newStagGpu(gs, float64, reals)
 var ss: StagGpu[VLEN,float32]  # single precision solver with -mixed:1

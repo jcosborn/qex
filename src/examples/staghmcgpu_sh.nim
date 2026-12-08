@@ -18,6 +18,8 @@
 ##   -fixed:0 the CG takes the exact sums of its dot products (SumX) in the
 ##   place of the fixed order ones; runs repeat bit for bit with either
 ##   -ipc:0 MPI for peers on the node too
+##   -hreals:18 the halo exchange of the links carries whole links where 12
+##   carry rows 0 and 1; -hearly:0 its messages start after the stores into peers
 ##   -check:1 first compares the smeared links and the smearing force with
 ##   gauge/hypsmear2 on random links
 import qex, gauge, gauge/[hypsmear, hypsmear2, gaugeGpu, hypGpu], physics/[qcdTypes, stagSolve, stagGpu]
@@ -163,6 +165,8 @@ letParam:
   batch:bool = 1  # solve the fermion terms of a force step together
   fixed:bool = 1  # the CG adds its dot products in a fixed order (sumFixed), else exactly (SumX)
   ipc:bool = 1  # peers on the same node store into each other's device memory, else MPI for them too
+  hreals = 12  # reals per link in the halo exchange of the links: 12 (rows 0 and 1, row 2 rebuilt) or 18
+  hearly:bool = 1  # the halo messages of the links start before the stores into peers
   check:bool = 0  # first compare the smearing and its force with gauge/hypsmear2
 
 installStandardParams()
@@ -175,6 +179,8 @@ DropWasteTimerRatio = timerWasteRatio
 VerboseGCStats = verboseGCStats
 VerboseTimer = verboseTimer
 haloIpc = ipc
+haloReals = hreals
+haloEarly = hearly
 
 if mass.len > 5:
   qexError "Unimlemented for mass: ", mass
@@ -270,7 +276,8 @@ proc checkSolvers =
   echo "Solver[force]:"
   for j in 0..<nt: checkStats("  F m=" & $mt(j) & " ", spf[j])
 
-var gg = newGpuGauge(lo)
+var gg = newGpuGauge(lo, su3 = true)
+gg.echoHalo
 # the smeared links are U(3), projectU without a determinant condition, so
 # the solvers keep their determinant; unsmeared links are SU(3) and 12 do
 let nl = if reals != 0: reals elif smear: 14 else: stagReals
