@@ -432,7 +432,7 @@ proc checkSU*(x: Mat1): auto {.inline, noinit.} =
   ## Returns the sum of deviations of x^dag x and det(x) from unitarity.
   var d = norm2(-1.0 + x.adj * x)
   d += norm2(-1.0 + x.determinant)
-  return d
+  d
 
 #[
 template rsqrtM2(r:typed; x:typed) =
