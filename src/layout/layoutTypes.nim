@@ -16,6 +16,9 @@ type
     nDim*: int32
     physGeom*: ptr cArray[int32]
     rankGeom*: ptr cArray[int32]
+    rankBlock*: ptr cArray[int32]      # consecutive ranks fill blocks of this shape in the rank grid
+    cellRank*: ptr cArray[int32]       # rank of each cell of the rank grid, cells counted with direction 0 slowest
+    rankCell*: ptr cArray[int32]       # [rank][nDim]: the cell of each rank
     innerGeom*: ptr cArray[int32]      #wrap
     outerGeom*: ptr cArray[int32]      #wls
     localGeom*: ptr cArray[int32]
