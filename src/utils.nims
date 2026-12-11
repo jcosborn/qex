@@ -2,7 +2,7 @@
 
 proc getMm*(): string =
   # return GC type as string
-  result = "refc"  # current QEX default is refc
+  result = "orc"  # Nim's default
   # find the last --mm: or --gc: on the command line
   for i in 1..paramCount():
     let p = paramStr(i)
