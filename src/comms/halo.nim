@@ -136,7 +136,9 @@ proc makeHaloLayout*[L:Layout](lo: L, fwdOffset,bckOffset: openarray[SomeInteger
       x[mu] -= 1
   toc("neighbors")
 
-proc makeHaloMap*[L](hl: HaloLayout[L], c: Comm, offsets: seq[seq[int32]]): HaloMap[L] =
+proc makeHaloMap*[L](hl: HaloLayout[L], c: Comm, offsets: seq[seq[int32]], par = -1, sites = true): HaloMap[L] =
+  ## par >= 0 keeps only the halo sites of that parity. sites = false leaves
+  ## the site gather empty: gather then moves every lane (GPU halo exchanges).
   tic("makeHaloMap")
   result.new
   result.layout = hl
@@ -164,8 +166,10 @@ proc makeHaloMap*[L](hl: HaloLayout[L], c: Comm, offsets: seq[seq[int32]]): Halo
   var ql = newSeq[RecvList](0)
   var ri = newSeq[tuple[rank,index:int]](vlen)
   result.perm = newSeq[int32](hl.nExt - hl.nOut)
+  let nh0 = hl.nOut + hl.nExtPar[0] - hl.nOutPar[0]  # halo sites of parity 0 come first
   for i in hl.nOut ..< hl.nExt:  # loop over halo sites
     result.perm[i-hl.nOut] = -1
+    if par >= 0 and int(i >= nh0) != par: continue
     let li = hl.lex[i]
     x.lexCoord(li, hl.outerExt)
     var keep = false
@@ -196,7 +200,7 @@ proc makeHaloMap*[L](hl: HaloLayout[L], c: Comm, offsets: seq[seq[int32]]): Halo
         if not covered(k):
           all = false
           if ri[k].rank == r: mine = false
-      if all or (r == rank and mine):
+      if sites and (all or (r == rank and mine)):
         result.perm[i-hl.nOut] = int32 p
         ql.add RecvList(didx: int32(i-hl.nOut), srank: int32 r, sidx: int32 o)
       for k in 0 ..< vlen:
@@ -298,7 +302,18 @@ template makeHalo*[L,F](hl: HaloLayout[L], f: F): auto =
   #makeHalo(hl, f, eval(F.type[0]))
   makeHalo(hl, f, eval(F.type.index(int)))
 
-proc setLanes[T](r: var T, x: T, p: int32) {.inline.} =
+type
+  RawField*[V: static int; T] = object
+    ## The sites of a field at p, without a layout, as a Halo reads them: the
+    ## field of the halo of an array in device memory on the CPU backend.
+    ## Defined before the gathers of this module, whose templates then find
+    ## its accessors wherever a Halo is updated.
+    p*: ptr UncheckedArray[T]
+template `[]`*(f: RawField; i: SomeInteger): untyped = f.p[i]
+template `{}`*[V: static int; T](f: RawField[V,T]; i: SomeInteger): untyped =
+  f.p[i div V][asSimd(i mod V)]
+
+proc setLanes*[T](r: var T, x: T, p: int32) {.inline.} =
   ## r = x with lane k of r taken from lane k xor p of x.
   if p == 0: r = x
   else:
@@ -413,6 +428,14 @@ proc `[]=`*(h: Halo, i: SomeInteger, x: auto) {.alwaysInline.} =
     h.field[i] = x
   else:
     h.halo[k] := x
+
+proc nbrFwd*(hl: HaloLayout; mu, i: int): int {.inline.} =
+  ## the extended index of x+mu, -1 outside: neighbors in threads code, as
+  ## nbrFwd of GpuBox in kernels
+  int hl.neighborFwd[mu][i]
+proc nbrBck*(hl: HaloLayout; mu, i: int): int {.inline.} =
+  ## the extended index of x-mu, -1 outside
+  int hl.neighborBck[mu][i]
 
 proc step*[I: SomeInteger](hl: HaloLayout, d: int, i: I, n: SomeInteger): I =
   ## The extended index n sites from i along d; n < 0 walks backward.

@@ -49,6 +49,30 @@ proc layoutSetupQ*(l: var LayoutQ) =
         echo "innerCb: ", icb
         echo "innerCbDir: ", icbd
       quit(-1)
+  # Ranks count through one block rankBlock of the rank grid after the other,
+  # with direction 0 slowest inside a block and from block to block:
+  #   rank of cell c = (index of block c div rankBlock)*nb + index of c mod rankBlock
+  # for nb ranks per block.
+  var nr = 1
+  for i in 0..<nd: nr = nr * l.rankGeom[i]
+  l.cellRank = cast[type(l.cellRank)](alloc(nr * sizeof(cint)))
+  l.rankCell = cast[type(l.rankCell)](alloc(nr * nd * sizeof(cint)))
+  var c = newSeq[int](nd)
+  for k in 0..<nr:
+    var j = k
+    for d in countdown(nd-1, 0):
+      c[d] = j mod l.rankGeom[d]
+      j = j div l.rankGeom[d]
+    var rb, rk = 0
+    var nb = 1
+    for d in 0..<nd:
+      let b = int l.rankBlock[d]
+      rb = rb*(l.rankGeom[d] div b) + c[d] div b
+      rk = rk*b + c[d] mod b
+      nb *= b
+    let r = rb*nb + rk
+    l.cellRank[k] = int32 r
+    for d in 0..<nd: l.rankCell[r*nd + d] = int32 c[d]
   l.physVol = pvol
   l.nSites = lvol
   l.nOdd = lvol div 2
@@ -107,7 +131,8 @@ proc lexr_i*[X,S,D:UncheckedArray[SomeInteger],N:SomeInteger](
 
 template layoutIndexImpl(l: LayoutQ; li: var LayoutIndexQ; crd: untyped) =
   # x = crd(d), the global coordinate in direction d:
-  #   rank  (x div localGeom) mod rankGeom -> ri, direction 0 slowest
+  #   rank  cell (x div localGeom) mod rankGeom -> ri, direction 0 slowest,
+  #         of rank cellRank[ri]
   #   lane  k = (x div outerGeom) mod innerGeom -> ii, direction 0 fastest
   #   outer o = x mod outerGeom -> oi, direction 0 fastest
   # ib = sum k*outerGeom; odd ib shifts o[innerCbDir] by innerCb mod outerGeom.
@@ -132,7 +157,7 @@ template layoutIndexImpl(l: LayoutQ; li: var LayoutIndexQ; crd: untyped) =
   if (ib and 1) != 0:
     oi += ((ocb + l.innerCb) mod l.outerGeom[l.innerCbDir] - ocb)*mcb
   if (p and 1) != 0: oi += l.nSitesOuter
-  li.rank = int32 ri
+  li.rank = l.cellRank[ri]
   li.index = int32((oi div 2)*l.nSitesInner + ii)
 
 proc layoutIndexQ*[T](l: LayoutQ; li: var LayoutIndexQ; coords: openArray[T]) =
@@ -150,10 +175,8 @@ proc layoutCoordQ*[T](l: ptr LayoutQ; coords: var openArray[T];
   # localGeom[i] = innerGeom[i]*outerGeom[i], so the first two terms are
   # multiples of outerGeom[i] and outer[i] = coords[i] mod outerGeom[i].
   var nd = l.nDim
-  var r = li.rank
-  for i in countdown(nd-1, 0):
-    coords[i] = l.localGeom[i] * (r mod l.rankGeom[i])
-    r = r div l.rankGeom[i]
+  for i in 0..<nd:
+    coords[i] = l.localGeom[i] * l.rankCell[li.rank*nd + i]
   var p = 0
   var ll = li.index mod l.nSitesInner
   var ib = 0

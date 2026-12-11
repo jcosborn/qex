@@ -68,6 +68,13 @@ proc update[L,F,T](w: PlaqWork[L,F,T], g: openArray[F], ds: openArray[seq[F]]) =
       w.h[k][mu].field = if k == 0: g[mu] else: ds[k-1][mu]
       w.h[k][mu].update(w.hm, comm)
 
+template plaqTr*(h, b, e, mu, nu: untyped): untyped =
+  ## tr U_mu(x) U_nu(x+mu) U_mu(x+nu)^+ U_nu(x)^+ at site e: h[mu][e] the
+  ## links with their halo, b.nbrFwd(mu, e) the site x+mu.  The same text in
+  ## threads code (QEX's Halo and HaloLayout) and in kernels (GpuHalos and
+  ## GpuBox of comms/halogpu).
+  dot(h[nu][e] * h[mu][b.nbrFwd(nu, e)], h[mu][e] * h[nu][b.nbrFwd(mu, e)])
+
 proc plaqSum*[L,F,T](w: PlaqWork[L,F,T], g: openArray[F]): float =
   if w.order != 0:
     raise newException(ValueError, "plaquette sum requires a workspace of order zero")
@@ -82,12 +89,8 @@ proc plaqSum*[L,F,T](w: PlaqWork[L,F,T], g: openArray[F]): float =
     var s = 0.0
     for i in h[0].field:
       for mu in 1..<nd:
-        let im = hl.neighborFwd[mu][i]
         for nu in 0..<mu:
-          let inn = hl.neighborFwd[nu][i]
-          let a = h[mu][i] * h[nu][im]
-          let b = h[nu][i] * h[mu][inn]
-          s += simdSum(redot(a, b))
+          s += simdSum(plaqTr(h, hl, i, mu, nu).re)
     sums[threadNum] = s
   for s in sums: result += s
   rankSum(result)

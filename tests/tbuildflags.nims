@@ -9,7 +9,7 @@ include "../build/buildTasks.nims"
 const
   # Every gcc gets prefetchFlag; gcc 15 and later get all of gccFlag.
   prefetchFlag = "-fno-prefetch-loop-arrays"
-  gccFlag = prefetchFlag & " -fno-allow-store-data-races"
+  gccFlag = prefetchFlag & " -fno-allow-store-data-races -fno-tree-slp-vectorize"
   # Every clang gets fpFlag; clang 19 gets all of clangFlag.
   fpFlag = "-fno-omit-frame-pointer"
   clangFlag = fpFlag & " -fno-slp-vectorize"
@@ -68,6 +68,21 @@ try:
   # Offload drivers read the input in a device pass before the host pass.
   cc = script(ccPath.quoteShell & " -undef \"$@\" > /dev/null; " & cmd & "-D__GNUC__=15 \"$@\"")
   check(gccFlag)
+  # build/nvcc.sh probes its host compiler without -x cuda and --cuda-gpu-arch=,
+  # which g++ rejects.
+  let hostCxx = dir / "hostcxx"  # nvcc.sh splits QEX_HOSTCXX at blanks
+  writeFile(hostCxx, "#!/bin/sh\nfor a; do case $a in cuda|--cuda-gpu-arch=*) exit 1;; esac; done\n" &
+            cmd & "-D__GNUC__=14 \"$@\"\n")
+  exec "chmod +x " & hostCxx.quoteShell
+  putEnv("QEX_HOSTCXX", hostCxx)
+  putEnv("CUDA_HOME", dir)
+  cpp = script("exec bash " & (qexDir / "build" / "nvcc.sh").quoteShell & " \"$@\"")
+  ccDef = "cpp"
+  cppflagsAlways = "-g -x cuda --cuda-gpu-arch=sm_90"
+  check(prefetchFlag)
+  doAssert (compiler.name, compiler.major) == ("gcc", 14)
+  ccDef = "cc"
+  cppflagsAlways = ""
 
   let mpi = script("exec \"$OMPI_CC\" \"$@\"")
   cflagsSpeed = "-Ofast -march=native"
@@ -170,6 +185,17 @@ try:
   check(prefetchFlag)
   doAssert "--d:SSE" in nimFlags and "--d:AVX" notin nimFlags, nimCmdArgs
   simd = ""
+
+  # Nim's nvcc passes the options to its host compiler, which needs
+  # -fno-strict-aliasing for Nim's code as gcc and clang do; it is not probed.
+  ccType = "nvcc"
+  check()
+  for key in ["--nvcc.options.always:", "--nvcc.cpp.options.always:"]:
+    var found = false
+    for f in nimFlags:
+      if f.startsWith(key) and "-fno-strict-aliasing" in f: found = true
+    doAssert found, nimCmdArgs
+  ccType = "gcc"
 
   cc = script("exit 1")
   var failed = false

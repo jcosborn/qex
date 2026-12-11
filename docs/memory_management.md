@@ -1,12 +1,11 @@
 # Memory management under ARC/ORC
 
-QEX currently by default uses `--mm:refc` though that may change in a
-future version.  Passing `--mm:` in `nimargs` selects another
-mode. Code must work under `orc`, the other destructor modes (`arc`,
-`atomicArc`, `yrc`), which all define `gcDestructors`, and `refc`. In
-the destructor modes every copy of a `ref`, seq or string runs hooks
-(`=copy`, `=sink`, `=destroy`), and under `arc` and `orc` the
-reference counts are not atomic.
+QEX requires Nim 2.2.12 or later and builds with its default `--mm:orc`;
+`--mm:` in `nimargs` selects another mode. Code must work under `orc`, the
+other destructor modes (`arc`, `atomicArc`, `yrc`), which all define
+`gcDestructors`, and `refc`. In the destructor modes every copy of a `ref`, seq
+or string runs hooks (`=copy`, `=sink`, `=destroy`), and under `arc` and `orc`
+the reference counts are not atomic.
 
 ## Inside `threads` blocks
 
@@ -42,6 +41,16 @@ threads:
   what the thread allocated.
 - Do not `return` from a region or catch its exceptions outside it. A worker's
   exception prints the error and exits; the master's propagates after the block.
+- Make closures in a proc that receives what they capture. A closure over the
+  locals of a region shares the one environment of the threads proc, made
+  before the region: every thread that owns it moves it out of the proc or
+  counts it without atomics. The environment of a closure made by a proc call
+  belongs to that call, so each thread owns its own and may store it. The
+  finalizer of `onGpuNowait` is made this way (`gpuFinalizer` in the backends):
+  it takes the device handles by value and the host variables by address, so
+  call it while those variables are alive. A kernel variable without an
+  address, such as a call that gives a ref, is copied by value: inside a
+  region name host data through variables, or every thread copies the ref.
 
 `{.cursor.}` is a raw pointer without runtime checks: the owner keeps the object
 alive while the cursor is in use. Under refc, `{.cursor.}` and `lent` change

@@ -106,6 +106,10 @@ proc compilerFlags(c: Compiler): seq[string] =
       # Under -Ofast, GCC can turn omp master assignments into stores by every thread.
       # Disable -fallow-store-data-races so workers cannot overwrite updates with stale values.
       result.add "-fno-allow-store-data-races"
+      # Under -Ofast with SSE3 or AVX, basic block vectorization of complex arithmetic
+      # (the add-subtract pattern) gives wrong 3x3 matrices in the copies that inlineProcs
+      # makes of the projection procs (tests/inline/tinline016; gcc 15.2 and 16.1).
+      result.add "-fno-tree-slp-vectorize"
   elif c.name == "clang":
     # With rbp free for allocation clang cannot realign a frame for spills: the
     # 32 byte AVX spill slots of the site kernels get 16 byte alignment and

@@ -350,4 +350,35 @@ PYCODE
 [[ $? == 0 ]] || exit 1
 
 echo
+echo "== 10. Massless fermions (mass 0) =="
+# The numerator of the ratio and, without the Hasenbusch mass, the fermion
+# action at mass 0: stag.solve takes solveReconR there and the force solve the
+# even system alone, with no division by the mass.  The stag_pv_hmc values
+# are of its branch staghmc-devel with the float32 gaussian of rng/milcrng,
+# which the runs of 3 and 6 had: reference_full_output/stag_pv_hmc_*_m0*.
+for nh in "" _nh0; do
+  m0dir="$outdir/m0$nh"
+  rm -rf "$m0dir"; mkdir -p "$m0dir"
+  $RUNJOB "$exe" \
+    -xml:"$mydir/test_input_m0$nh.xml" \
+    -start_config:0 -end_config:1 -config_space:1 -save_freq:0 -verbosity:1 \
+    > "$m0dir/out" 2>&1 || exit $?
+
+  echo "-- ${nh:+Nh=0, }self-regression (rtol=1e-12, scaled atol for T) --"
+  selfRegressionOutput "$m0dir/out" > "$m0dir/self.check"
+  hamiltonianDiff "$mydir/self_regression_m0$nh.ref" "$m0dir/self.check" || exit 1
+  echo "OK"
+
+  echo "-- ${nh:+Nh=0, }cross-implementation vs. stag_pv_hmc --"
+  grep -E '^MEASplaq |^MEASplaqs4 |^MEASploop ' "$m0dir/out" > "$m0dir/cross.check"
+  diffnum "$mydir/stag_pv_hmc_reference_m0$nh.ref" "$m0dir/cross.check" 1e-13 || exit 1
+  awk '
+    /^Beginning H:/ { sub(/^Beginning /, ""); beg=$0 }
+    /^Ending H:/ { sub(/^Ending /, ""); last=$0; print "HAM_BEG " beg; print "HAM_END " last; exit }
+  ' "$m0dir/out" > "$m0dir/cross_ham.check"
+  hamiltonianDiff "$mydir/stag_pv_hmc_reference_hamiltonian_m0$nh.ref" "$m0dir/cross_ham.check" || exit 1
+  echo "OK"
+done
+
+echo
 echo "eightFlavorSMG test suite passed"

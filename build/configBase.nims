@@ -81,8 +81,8 @@ proc getNimFlags*(fo: flagsOpts): seq[string] =
   cc ~ ccType
   # These replace the options of ccType in Nim's config/nim.cfg, which for
   # gcc and clang carry -fno-strict-aliasing: Nim's generated code breaks
-  # the aliasing rules.
-  let na = if ccType in ["gcc", "clang"]: " -fno-strict-aliasing" else: ""
+  # the aliasing rules.  Nim's nvcc passes the options to its host compiler.
+  let na = if ccType in ["gcc", "clang", "nvcc"]: " -fno-strict-aliasing" else: ""
   exe ! cc
   linkerexe ! ld
   options.always ! (cflagsAlways & na)
@@ -128,9 +128,6 @@ proc getNimFlags*(fo: flagsOpts): seq[string] =
   embedsrc ~ ""
   #exceptions ~ quirky
 
-  if not nimargs.any(proc (x:string):bool = x.startswith("--mm:")):
-    mm ~ refc  # FIXME: keep refc default for now
-
   if not fo.debug:
     d ~ "release"
     d ~ "danger"
@@ -157,6 +154,11 @@ proc getNimFlags*(fo: flagsOpts): seq[string] =
     putenv ~ e
     let t = e.split("=")
     putenv(t[0],join(t[1..^1]))
+  # With QEX's loops unrolled in Nim, the kernels that inlineProcs builds for
+  # tongpu and hypGpu exceed the default 10^7 iterations of the VM; a value
+  # in nimargs comes later and wins.
+  if getEnv("STATIC_UNROLL") == "1":
+    maxLoopIterationsVM ~ 1000000000
   defargs.add nimargs
   return defargs
 

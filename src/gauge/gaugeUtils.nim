@@ -1023,7 +1023,9 @@ proc randomSU*(x: Field, r: var RNGField) =
   x.gaussian r
   x.projectSU
 
-proc randTah3(m: var auto, s: var auto) =
+proc randTah3*(m: var auto, s: var auto) =
+  ## the site fill of randomTAH: m traceless antihermitian from 8 gaussians
+  ## of the generator s
   let s2 = 0.70710678118654752440;  # sqrt(1/2)
   let s3 = 0.57735026918962576450;  # sqrt(1/3)
   let r3 = s2 * gaussian(s)

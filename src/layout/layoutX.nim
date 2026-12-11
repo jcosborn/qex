@@ -96,6 +96,20 @@ proc newLayoutX*(comm: Comm; lat: openArray[int]; V: static[int];
   echo "#rankGeom:" & $rg
   echo "#localGeom:" & $lg
 
+  if rg[0..<nd].foldl(a*b) != nRanks:  # the rank tables hold one cell per rank
+    raise newException(ValueError, &"rank geometry {rg} in {nd} directions for {nRanks} ranks")
+  # The rank index counts the rank grid along t first.  With
+  # -rankblock:b0,b1,.. it counts through one b0 x b1 x .. block of the grid
+  # after the other, in every layout of the run, so that the consecutive
+  # ranks a launcher puts on a node hold neighboring sublattices.
+  var rb = intSeqParam("rankblock")
+  if rb.len == 0:
+    rb = 1.repeat nd
+  else:
+    echo "#rankBlock:" & $rb
+    if rb.len != nd or (0..<nd).anyIt(rb[it] < 1 or rg[it] mod rb[it] != 0):
+      raise newException(ValueError, &"rank block {rb} does not divide the rank geometry {rg} in {nd} directions")
+
   if ig0.len == 0:
     ig = intSeqParam("innergeom")
   else:
@@ -106,8 +120,12 @@ proc newLayoutX*(comm: Comm; lat: openArray[int]; V: static[int];
     ig.setLen(nd)
     partitionGeom(og, ig, lg, V, 1)
   else:
+    var nl = 1
     for i in 0..<nd:
       og[i] = lg[i] div ig[i]
+      nl *= ig[i]
+    if nl != V:  # the layout would hold nl lanes where its fields count V
+      raise newException(ValueError, &"inner geometry {ig} holds {nl} lanes, the layout {V}")
   echo "#innerGeom:" & $ig
   echo "#outerGeom:" & $og
 
@@ -139,6 +157,7 @@ proc newLayoutX*(comm: Comm; lat: openArray[int]; V: static[int];
     for i,x in a: result[i] = x.cint
   result.lq.physGeom = ca(lat)
   result.lq.rankGeom = ca(rg)
+  result.lq.rankBlock = ca(rb)
   result.lq.innerGeom = ca(ig)
   #result.lq.outerGeom = ca(og)
   #result.lq.localGeom = ca(lg)
